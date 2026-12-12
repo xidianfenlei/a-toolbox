@@ -268,6 +268,22 @@ object FileOps {
 
     fun md5(cr: ContentResolver, uri: Uri): String = hash(cr, uri, -1L)
 
+    /** 读文本文件（上限 2MB，防止把大文件读进内存） */
+    fun readText(cr: ContentResolver, uri: Uri, cap: Int = 2 * 1024 * 1024): String {
+        val input = cr.openInputStream(uri) ?: throw IOException("无法读取")
+        input.use { ins ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                if (out.size() > cap) throw IOException("文件过大")
+            }
+            return out.toString("UTF-8")
+        }
+    }
+
     fun prefixHash(cr: ContentResolver, uri: Uri, bytes: Long = 64L * 1024): String = hash(cr, uri, bytes)
 
     /**

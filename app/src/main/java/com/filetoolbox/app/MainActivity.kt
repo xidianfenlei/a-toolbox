@@ -1,32 +1,43 @@
 package com.filetoolbox.app
 
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.SharedPreferences
-import android.content.res.Configuration
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
-import android.widget.Button
-import android.widget.CheckBox
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.checkbox.MaterialCheckBox
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.progressindicator.LinearProgressIndicator
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQ_PICK = 1001
@@ -40,189 +51,351 @@ class MainActivity : Activity() {
     private val busy = AtomicBoolean(false)
     private val cancelFlag = AtomicBoolean(false)
 
-    private var cBg = 0
-    private var cCard = 0
-    private var cInk = 0
-    private var cInk2 = 0
-    private var cAccent = 0
-
     private lateinit var prefs: SharedPreferences
+    private var treeUri: Uri? = null
+    private val dirStack = ArrayList<Pair<String, String>>()
+    private var entries: List<DocEntry> = emptyList()
+    private val selection = LinkedHashSet<String>()
+    private var sortMode = 0
+    private var keyword = ""
+
     private lateinit var tvPath: TextView
+    private lateinit var etSearch: EditText
+    private lateinit var rv: RecyclerView
+    private lateinit var adapter: FileAdapter
+    private lateinit var bar: LinearProgressIndicator
+    private lateinit var btnCancel: MaterialButton
+    private lateinit var tvStatus: TextView
     private lateinit var tvLog: TextView
     private lateinit var logScroll: ScrollView
-    private lateinit var progress: ProgressBar
-    private lateinit var cbRecursive: CheckBox
-    private lateinit var btnPick: Button
-    private lateinit var btnOrganize: Button
-    private lateinit var btnDuplicate: Button
-    private lateinit var btnRename: Button
-    private lateinit var btnCover: Button
-    private lateinit var btnCancel: Button
-
-    private var treeUri: Uri? = null
-    private var pendingCoverTarget: DocEntry? = null
+    private lateinit var logBox: LinearLayout
+    private lateinit var cbRecursive: MaterialCheckBox
+    private val actionButtons = ArrayList<MaterialButton>()
     private val logLines = ArrayList<String>()
+    private var pendingCoverTarget: DocEntry? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences(PREF, MODE_PRIVATE)
-        applyPalette()
         setContentView(buildUi())
 
-        prefs.getString(KEY_TREE, null)?.let {
-            treeUri = Uri.parse(it)
-            refreshPath()
-            log("已恢复上次选择的目录")
-        } ?: log("请先点击「选择文件夹」授权一个目录；建议先拿一个测试文件夹跑一遍")
-    }
-
-    private fun applyPalette() {
-        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        if (night) {
-            cBg = 0xFF121417.toInt()
-            cCard = 0xFF1E2126.toInt()
-            cInk = 0xFFE6E8EB.toInt()
-            cInk2 = 0xFF9AA0A6.toInt()
-            cAccent = 0xFF6E9BFF.toInt()
+        val saved = prefs.getString(KEY_TREE, null)
+        if (saved == null) {
+            log("请先点「选择」授权一个目录")
+            tvPath.text = "未选择目录"
         } else {
-            cBg = 0xFFF5F6FA.toInt()
-            cCard = 0xFFFFFFFF.toInt()
-            cInk = 0xFF1A1C1E.toInt()
-            cInk2 = 0xFF6B7280.toInt()
-            cAccent = 0xFF2F6FED.toInt()
+            treeUri = Uri.parse(saved)
+            val rootId = DocumentsContract.getTreeDocumentId(Uri.parse(saved))
+            dirStack.add(rootId to "根目录")
+            loadDir()
         }
     }
 
-    // ---------------- UI ----------------
+    // ---------------- UI 构建 ----------------
 
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(cBg)
-            setPadding(dp(16), dp(16), dp(16), dp(12))
+            setPadding(dp(14), dp(12), dp(14), dp(10))
         }
 
-        root.addView(TextView(this).apply {
-            text = "智能文件工具箱"
-            textSize = 22f
-            setTextColor(cInk)
+        // 顶部：标题 + 撤销
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "文件工具箱"
+            textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-
-        root.addView(TextView(this).apply {
-            text = "分类 · 查重 · 批量重命名 · 媒体换封面"
-            textSize = 12f
-            setTextColor(cInk2)
-            setPadding(0, dp(4), 0, dp(12))
-        })
-
-        tvPath = TextView(this).apply {
-            text = "未选择文件夹"
-            textSize = 13f
-            setTextColor(cInk)
-            background = rounded(cCard, dp(12))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        root.addView(tvPath, lpMatch(dp(58)))
-
-        btnPick = Button(this).apply {
-            text = "选择文件夹"
+        header.addView(MaterialButton(this).apply {
+            backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+            text = "↩ 撤销"
             isAllCaps = false
-            textSize = 15f
-            setTextColor(0xFFFFFFFF.toInt())
-            stateListAnimator = null
-            background = rounded(cAccent, dp(12))
-            setOnClickListener { pickFolder() }
+            setOnClickListener { showUndoDialog() }
+        })
+        root.addView(header)
+
+        // 路径卡片
+        val pathCard = MaterialCardView(this).apply {
+            radius = dp(14).toFloat()
+            cardElevation = 0f
         }
-        root.addView(btnPick, lpMatch(dp(46)).also { it.topMargin = dp(10) })
-
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnOrganize = moduleButton("智能分类") { startOrganize() }
-        btnDuplicate = moduleButton("文件查重") { startFindDuplicates() }
-        btnRename = moduleButton("批量重命名") { showRenameDialog() }
-        btnCover = moduleButton("换封面") { showCoverPicker() }
-        row.addView(btnOrganize, weighted(dp(6)))
-        row.addView(btnDuplicate, weighted(dp(6)))
-        row.addView(btnRename, weighted(dp(6)))
-        row.addView(btnCover, weighted(0))
-        root.addView(row, lpMatch(dp(42)).also { it.topMargin = dp(12) })
-
-        cbRecursive = CheckBox(this).apply {
-            text = "包含子文件夹（递归，作用于分类与查重）"
+        val pathRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(8), dp(8))
+        }
+        tvPath = TextView(this).apply {
+            text = "未选择目录"
             textSize = 12f
-            setTextColor(cInk2)
-            isChecked = false
+            maxLines = 2
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        root.addView(cbRecursive, lpMatch(dp(40)))
+        pathRow.addView(tvPath)
+        pathRow.addView(MaterialButton(this).apply {
+            text = "⬆"
+            backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+            isAllCaps = false
+            minWidth = 0
+            setOnClickListener { goUp() }
+        })
+        pathRow.addView(MaterialButton(this).apply {
+            text = "选择"
+            isAllCaps = false
+            setOnClickListener { pickFolder() }
+        })
+        pathCard.addView(pathRow)
+        root.addView(pathCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(8) })
 
-        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        // 搜索 + 排序
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        etSearch = EditText(this).apply {
+            hint = "搜索当前目录"
+            textSize = 14f
+            singleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    keyword = s?.toString().orEmpty()
+                    render()
+                }
+            })
+        }
+        searchRow.addView(etSearch)
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("名称", "大小", "时间", "类型")
+            )
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    sortMode = position
+                    render()
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+        }
+        searchRow.addView(spinner, LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(searchRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(4) })
+
+        cbRecursive = MaterialCheckBox(this).apply {
+            text = "包含子文件夹（分类 / 查重 / 相似图 / 归档生效）"
+            textSize = 12f
+        }
+        root.addView(cbRecursive)
+
+        // 进度
+        bar = LinearProgressIndicator(this).apply {
             max = 100
             isIndeterminate = false
             visibility = View.GONE
-            progressTintList = android.content.res.ColorStateList.valueOf(cAccent)
         }
-        root.addView(progress, lpMatch(dp(8)).also { it.topMargin = dp(4) })
+        root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).also { it.topMargin = dp(2) })
 
-        btnCancel = Button(this).apply {
+        btnCancel = MaterialButton(this).apply {
             text = "取消任务"
+            backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
             isAllCaps = false
             textSize = 12f
-            setTextColor(cInk)
-            stateListAnimator = null
-            background = rounded(cCard, dp(10))
             visibility = View.GONE
             setOnClickListener {
                 cancelFlag.set(true)
-                toast("正在停止，当前文件处理完就退出…")
+                toast("正在停止，当前文件处理完就退出")
             }
         }
-        root.addView(btnCancel, lpMatch(dp(34)).also { it.topMargin = dp(4) })
+        root.addView(btnCancel)
 
+        // 文件列表
+        adapter = FileAdapter(this, accentColor(), { e -> onTap(e) }, { e -> onHold(e) })
+        rv = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = this@MainActivity.adapter
+            clipToPadding = false
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        root.addView(rv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        tvStatus = TextView(this).apply {
+            textSize = 11f
+            alpha = 0.7f
+        }
+        root.addView(tvStatus)
+
+        // 日志抽屉开关
+        val logToggle = MaterialButton(this).apply {
+            text = "显示日志"
+            backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+            isAllCaps = false
+            textSize = 12f
+            setOnClickListener {
+                val show = logBox.visibility != View.VISIBLE
+                logBox.visibility = if (show) View.VISIBLE else View.GONE
+                text = if (show) "隐藏日志" else "显示日志"
+            }
+        }
+        root.addView(logToggle)
+
+        logBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
         tvLog = TextView(this).apply {
-            textSize = 11.5f
-            setTextColor(cInk)
+            textSize = 10.5f
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
-            background = rounded(cCard, dp(12))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            text = ""
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
-        logScroll = ScrollView(this).apply { isFillViewport = true; addView(tvLog) }
-        root.addView(logScroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ).also { it.topMargin = dp(10) })
+        logScroll = ScrollView(this).apply {
+            addView(tvLog)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(120))
+        }
+        logBox.addView(logScroll)
+        root.addView(logBox)
+
+        // 动作区：两行四列
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        grid.addView(makeRow(
+            listOf(
+                "分类" to { startOrganize() },
+                "查重" to { startFindDuplicates() },
+                "相似图" to { showSimilarDialog() },
+                "归档" to { startArchive() }
+            )
+        ))
+        grid.addView(makeRow(
+            listOf(
+                "压缩" to { showCompressDialog() },
+                "重命名" to { showRenameDialog() },
+                "换封面" to { showCoverPicker() },
+                "去 EXIF" to { startStripExif() }
+            )
+        ))
+        root.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(6) })
 
         return root
     }
 
-    private fun moduleButton(label: String, onClick: () -> Unit) = Button(this).apply {
-        text = label
-        isAllCaps = false
-        textSize = 12.5f
-        setTextColor(cInk)
-        stateListAnimator = null
-        background = rounded(cCard, dp(12))
-        setOnClickListener { onClick() }
+    private fun makeRow(items: List<Pair<String, () -> Unit>>): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        for ((label, action) in items) {
+            val b = MaterialButton(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 12.5f
+                minWidth = 0
+                insetTop = 0
+                insetBottom = 0
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).also { it.rightMargin = dp(6) }
+                setOnClickListener { action() }
+            }
+            actionButtons.add(b)
+            row.addView(b)
+        }
+        return row
     }
 
-    private fun weighted(rightMargin: Int) =
-        LinearLayout.LayoutParams(0, dp(42), 1f).also { it.rightMargin = rightMargin }
-
-    private fun lpMatch(h: Int) =
-        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, h)
+    private fun accentColor(): Int {
+        val attr = intArrayOf(androidx.appcompat.R.attr.colorPrimary)
+        val a = obtainStyledAttributes(attr)
+        val c = a.getColor(0, 0xFF2F6FED.toInt())
+        a.recycle()
+        return c
+    }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun dp(v: Float): Int = (v * resources.displayMetrics.density).toInt()
+    // ---------------- 目录与列表 ----------------
 
-    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = radius.toFloat()
-        setColor(color)
+    private fun currentDirId(): String? = dirStack.lastOrNull()?.first
+
+    private fun loadDir() {
+        val uri = treeUri ?: return
+        val id = currentDirId() ?: return
+        tvPath.text = dirStack.joinToString(" / ") { it.second }
+        if (!busy.compareAndSet(false, true)) return
+        io.execute {
+            val list = try {
+                FileOps.children(contentResolver, uri, id)
+            } catch (t: Throwable) {
+                ui.post { toast("读取目录失败: ${t.message}") }
+                emptyList()
+            }
+            ui.post {
+                busy.set(false)
+                entries = list
+                selection.clear()
+                render()
+            }
+        }
     }
 
-    // ---------------- 目录选择 ----------------
+    private fun render() {
+        val filtered = entries.filter {
+            keyword.isBlank() || it.name.contains(keyword, ignoreCase = true)
+        }
+        val sorted = when (sortMode) {
+            1 -> filtered.sortedWith(compareByDescending<DocEntry> { it.isDir }.thenByDescending { it.size })
+            2 -> filtered.sortedWith(compareByDescending<DocEntry> { it.isDir }.thenByDescending { it.lastModified })
+            3 -> filtered.sortedWith(compareByDescending<DocEntry> { it.isDir }.thenBy { ext(it.name) })
+            else -> filtered.sortedWith(compareByDescending<DocEntry> { it.isDir }.thenBy { it.name.lowercase() })
+        }
+        adapter.submit(sorted, selection)
+        tvStatus.text = "共 ${sorted.size} 项" + if (selection.isEmpty()) "" else " · 已选 ${selection.size} 项"
+    }
+
+    private fun ext(name: String): String {
+        val i = name.lastIndexOf('.')
+        return if (i > 0) name.substring(i + 1).lowercase(Locale.ROOT) else ""
+    }
+
+    private fun onTap(e: DocEntry) {
+        if (selection.isNotEmpty()) {
+            toggle(e)
+            return
+        }
+        if (e.isDir) {
+            dirStack.add(e.documentId to e.name)
+            loadDir()
+        } else {
+            toast("${e.name}")
+        }
+    }
+
+    private fun onHold(e: DocEntry) {
+        toggle(e)
+    }
+
+    private fun toggle(e: DocEntry) {
+        if (!selection.add(e.documentId)) selection.remove(e.documentId)
+        render()
+    }
+
+    private fun goUp() {
+        if (dirStack.size > 1) {
+            dirStack.removeAt(dirStack.size - 1)
+            loadDir()
+        } else {
+            toast("已经在最上层")
+        }
+    }
+
+    private fun targets(): List<DocEntry> {
+        val files = entries.filter { !it.isDir }
+        if (selection.isEmpty()) return files
+        return files.filter { it.documentId in selection }
+    }
 
     private fun pickFolder() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
@@ -249,12 +422,13 @@ class MainActivity : Activity() {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             } catch (e: SecurityException) {
-                log("⚠️ 持久授权失败，重启应用后需重新选择目录")
+                log("⚠️ 持久授权失败，重启后需重新选择")
             }
             treeUri = uri
             prefs.edit().putString(KEY_TREE, uri.toString()).apply()
-            refreshPath()
-            log("✅ 已选择目录: ${uri.lastPathSegment}")
+            dirStack.clear()
+            dirStack.add(DocumentsContract.getTreeDocumentId(uri) to "根目录")
+            loadDir()
             return
         }
         if (requestCode == REQ_COVER && resultCode == RESULT_OK) {
@@ -262,356 +436,26 @@ class MainActivity : Activity() {
             val target = pendingCoverTarget
             pendingCoverTarget = null
             if (target == null) {
-                toast("目标文件记录丢失，请重新选一次")
+                toast("目标文件记录丢失，请重新选")
                 return
             }
             applyCover(target, img)
         }
     }
 
-    private fun refreshPath() {
-        val uri = treeUri ?: return
-        tvPath.text = "当前目录：${uri.lastPathSegment ?: uri.toString()}"
-    }
-
-    // ---------------- 模块 1：智能分类 ----------------
-
-    private fun startOrganize() {
-        val uri = treeUri
-        if (uri == null) {
-            toast("请先选择要整理的文件夹")
-            return
-        }
-        val recursive = cbRecursive.isChecked
-        runTask(if (recursive) "智能分类（含子文件夹）" else "智能分类") {
-            val stats = FileOrganizer.organize(
-                cr = contentResolver,
-                treeUri = uri,
-                recursive = recursive,
-                log = { line -> ui.post { log(line) } },
-                progress = { d, t -> ui.post { progress.progress = if (t > 0) d * 100 / t else 0 } },
-                isCancelled = { cancelFlag.get() }
-            )
-            ui.post { log("🎉 完成：移动 ${stats.moved} 个，跳过 ${stats.skipped} 个") }
-        }
-    }
-
-    // ---------------- 模块 2：文件查重 ----------------
-
-    private fun startFindDuplicates() {
-        val uri = treeUri
-        if (uri == null) {
-            toast("请先选择文件夹")
-            return
-        }
-        val recursive = cbRecursive.isChecked
-        runTask(if (recursive) "文件查重（含子文件夹）" else "文件查重") {
-            val rootId = DocumentsContract.getTreeDocumentId(uri)
-            val groups = DuplicateFinder.find(
-                cr = contentResolver,
-                treeUri = uri,
-                rootDocId = rootId,
-                recursive = recursive,
-                log = { line -> ui.post { log(line) } },
-                progress = { d, t -> ui.post { progress.progress = if (t > 0) d * 100 / t else 0 } },
-                isCancelled = { cancelFlag.get() }
-            )
-            ui.post {
-                log("🎉 找到 ${groups.size} 组重复文件")
-                showDuplicateDialog(groups)
-            }
-        }
-    }
-
-    private fun showDuplicateDialog(groups: List<DuplicateFinder.Group>) {
-        if (groups.isEmpty()) {
-            toast("没有发现重复文件")
-            return
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-        }
-        val checks = ArrayList<Pair<CheckBox, DocEntry>>()
-
-        groups.forEachIndexed { gi, g ->
-            box.addView(TextView(this).apply {
-                text = "第 ${gi + 1} 组 · ${fmtSize(g.size)} × ${g.files.size} · 可省 ${fmtSize(g.size * (g.files.size - 1))}"
-                textSize = 13f
-                setTextColor(cInk)
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(10), 0, dp(2))
-            })
-            g.files.forEachIndexed { fi, f ->
-                val cb = CheckBox(this).apply {
-                    text = if (fi == 0) "${f.name}（默认保留）" else f.name
-                    textSize = 12.5f
-                    setTextColor(cInk)
-                    isChecked = fi != 0
-                }
-                box.addView(cb)
-                checks.add(cb to f)
-            }
-        }
-
-        val scroll = ScrollView(this).apply { addView(box) }
-        scroll.layoutParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, dp(340)
-        )
-
-        AlertDialog.Builder(this)
-            .setTitle("发现 ${groups.size} 组重复文件")
-            .setView(scroll)
-            .setNegativeButton("关闭", null)
-            .setPositiveButton("删除选中") { _, _ ->
-                val targets = checks.filter { it.first.isChecked }.map { it.second }
-                if (targets.isEmpty()) {
-                    toast("未选中任何文件")
-                    return@setPositiveButton
-                }
-                deleteFiles(targets)
-            }
-            .show()
-    }
-
-    private fun deleteFiles(targets: List<DocEntry>) {
-        if (!busy.compareAndSet(false, true)) {
-            toast("已有任务在运行，请稍候")
-            return
-        }
-        cancelFlag.set(false)
-        progress.progress = 0
-        setRunning(true)
-        log("▶ 删除 ${targets.size} 个重复文件")
-        io.execute {
-            var ok = 0
-            var fail = 0
-            var freed = 0L
-            targets.forEachIndexed { i, f ->
-                if (cancelFlag.get()) return@forEachIndexed
-                if (FileOps.delete(contentResolver, f.uri)) {
-                    ok++
-                    freed += maxOf(0L, f.size)
-                } else {
-                    fail++
-                }
-                ui.post { progress.progress = (i + 1) * 100 / targets.size }
-            }
-            ui.post {
-                log("🎉 已删除 $ok 个，失败 $fail 个，释放约 ${fmtSize(freed)}")
-                setRunning(false)
-                busy.set(false)
-            }
-        }
-    }
-
-    // ---------------- 模块 3：批量重命名 ----------------
-
-    private fun showRenameDialog() {
-        val uri = treeUri
-        if (uri == null) {
-            toast("请先选择文件夹")
-            return
-        }
-
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-        }
-        val etPrefix = EditText(this).apply {
-            hint = "前缀，可留空；例如 旅行"
-            textSize = 14f
-            setTextColor(cInk)
-        }
-        val cbDate = CheckBox(this).apply {
-            text = "加入文件修改日期（yyyyMMdd）"
-            textSize = 13f
-            setTextColor(cInk)
-            isChecked = true
-        }
-        val cbIndex = CheckBox(this).apply {
-            text = "加入序号（01、02…）"
-            textSize = 13f
-            setTextColor(cInk)
-            isChecked = true
-        }
-        box.addView(etPrefix)
-        box.addView(cbDate)
-        box.addView(cbIndex)
-        box.addView(TextView(this).apply {
-            text = "结果示例：旅行_20240101_01_原文件名.jpg\n执行前会先显示完整预览，可确认后再动手。"
-            textSize = 11.5f
-            setTextColor(cInk2)
-            setPadding(0, dp(6), 0, 0)
-        })
-
-        AlertDialog.Builder(this)
-            .setTitle("批量重命名（仅当前目录第一层）")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("下一步") { _, _ ->
-                val prefix = etPrefix.text.toString().trim()
-                if (prefix.isEmpty() && !cbDate.isChecked && !cbIndex.isChecked) {
-                    toast("请至少设置一项规则")
-                    return@setPositiveButton
-                }
-                if (BatchRenamer.containsIllegal(prefix)) {
-                    toast("前缀里有非法字符：\\ / : * ? \" < > |")
-                    return@setPositiveButton
-                }
-                buildRenamePlan(uri, BatchRenamer.Options(prefix, cbDate.isChecked, cbIndex.isChecked))
-            }
-            .show()
-    }
-
-    private fun buildRenamePlan(uri: Uri, options: BatchRenamer.Options) {
-        runTask("生成重命名计划") {
-            val rootId = DocumentsContract.getTreeDocumentId(uri)
-            val entries = FileOps.children(contentResolver, uri, rootId)
-            val files = entries.filter { !it.isDir && !it.name.startsWith(".") }
-            if (files.isEmpty()) {
-                ui.post { log("目录内没有可重命名的文件") }
-                return@runTask
-            }
-            val plan = BatchRenamer
-                .buildPlan(files, options, entries.map { it.name }.toSet())
-                .filter { it.oldName != it.newName }
-            if (plan.isEmpty()) {
-                ui.post { log("按当前规则，没有文件名需要变更") }
-                return@runTask
-            }
-            ui.post {
-                log("计划重命名 ${plan.size} 个文件，等待确认")
-                showRenamePreview(plan)
-            }
-        }
-    }
-
-    private fun showRenamePreview(plan: List<BatchRenamer.PlanItem>) {
-        val shown = plan.take(40).joinToString("\n") { "${it.oldName}\n  → ${it.newName}" }
-        val tail = if (plan.size > 40) "\n… 另有 ${plan.size - 40} 条未显示" else ""
-        val tv = TextView(this).apply {
-            text = shown + tail
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTextColor(cInk)
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-        }
-        val scroll = ScrollView(this).apply { addView(tv) }
-        scroll.layoutParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, dp(320)
-        )
-        AlertDialog.Builder(this)
-            .setTitle("确认重命名 ${plan.size} 个文件")
-            .setView(scroll)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("执行") { _, _ -> applyRename(plan) }
-            .show()
-    }
-
-    private fun applyRename(plan: List<BatchRenamer.PlanItem>) {
-        runTask("批量重命名") {
-            val (ok, fail) = BatchRenamer.apply(
-                contentResolver,
-                plan,
-                log = { line -> ui.post { log(line) } },
-                progress = { d, t -> ui.post { progress.progress = if (t > 0) d * 100 / t else 0 } },
-                isCancelled = { cancelFlag.get() }
-            )
-            ui.post { log("🎉 完成：成功 $ok 个，失败 $fail 个") }
-        }
-    }
-
-    // ---------------- 模块 4：换封面 ----------------
-
-    private fun showCoverPicker() {
-        val uri = treeUri
-        if (uri == null) {
-            toast("请先选择文件夹")
-            return
-        }
-        if (!busy.compareAndSet(false, true)) {
-            toast("已有任务在运行，请稍候")
-            return
-        }
-        cancelFlag.set(false)
-        logLines.clear()
-        tvLog.text = ""
-        setRunning(true)
-        log("▶ 扫描可换封面的文件（MP3 / EPUB，仅当前目录第一层）")
-
-        io.execute {
-            val files = try {
-                val rootId = DocumentsContract.getTreeDocumentId(uri)
-                FileOps.children(contentResolver, uri, rootId)
-                    .filter { !it.isDir && !it.name.startsWith(".") && CoverChanger.kindOf(it.name) != null }
-            } catch (t: Throwable) {
-                ui.post {
-                    log("❌ ${t.message}")
-                    setRunning(false)
-                    busy.set(false)
-                }
-                return@execute
-            }
-            ui.post {
-                setRunning(false)
-                busy.set(false)
-                if (files.isEmpty()) {
-                    log("这个目录里没有 MP3 或 EPUB 文件")
-                    return@post
-                }
-                log("找到 ${files.size} 个候选文件")
-                val names = files.map { "${it.name}" }.toTypedArray()
-                AlertDialog.Builder(this)
-                    .setTitle("选一个文件换封面")
-                    .setItems(names) { _, which ->
-                        pendingCoverTarget = files[which]
-                        log("已选：${files[which].name}")
-                        pickCoverImage()
-                    }
-                    .setNegativeButton("取消", null)
-                    .show()
-            }
-        }
-    }
-
-    private fun pickCoverImage() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "image/*"
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        try {
-            startActivityForResult(intent, REQ_COVER)
-        } catch (e: Exception) {
-            toast("无法打开图片选择器: ${e.message}")
-        }
-    }
-
-    private fun applyCover(target: DocEntry, imageUri: Uri) {
-        val tree = treeUri ?: return
-        runTask("换封面：${target.name}") {
-            val cover = CoverArt.prepare(contentResolver, imageUri, 512)
-            ui.post { log("封面已压缩为 JPEG（最长边 512px，${fmtSize(cover.size.toLong())}）") }
-            val msg = CoverChanger.replace(contentResolver, tree, target, cover)
-            ui.post { log("🎉 ${target.name}：$msg") }
-        }
-    }
-
-    // ---------------- 任务调度 ----------------
+    // ---------------- 任务框架 ----------------
 
     private fun runTask(title: String, block: () -> Unit) {
         if (!busy.compareAndSet(false, true)) {
-            toast("已有任务在运行，请稍候")
+            toast("已有任务在运行")
             return
         }
         cancelFlag.set(false)
         logLines.clear()
         tvLog.text = ""
-        progress.progress = 0
+        bar.setProgressCompat(0, false)
         setRunning(true)
         log("▶ $title")
-
         io.execute {
             try {
                 block()
@@ -621,21 +465,506 @@ class MainActivity : Activity() {
                 ui.post {
                     setRunning(false)
                     busy.set(false)
+                    loadDir()
                 }
             }
         }
     }
 
     private fun setRunning(running: Boolean) {
-        progress.visibility = if (running) View.VISIBLE else View.GONE
+        bar.visibility = if (running) View.VISIBLE else View.GONE
         btnCancel.visibility = if (running) View.VISIBLE else View.GONE
-        btnOrganize.isEnabled = !running
-        btnDuplicate.isEnabled = !running
-        btnRename.isEnabled = !running
-        btnCover.isEnabled = !running
+        for (b in actionButtons) b.isEnabled = !running
     }
 
-    private fun fmtSize(bytes: Long): String {
+    private fun log(line: String) {
+        logLines.add(line)
+        if (logLines.size > 300) logLines.subList(0, logLines.size - 300).clear()
+        tvLog.text = logLines.joinToString("\n")
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    // ---------------- 分类 ----------------
+
+    private fun startOrganize() {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        val recursive = cbRecursive.isChecked
+        runTask("智能分类") {
+            val ops = ArrayList<Journal.Item>()
+            val stats = FileOrganizer.organize(
+                cr = contentResolver,
+                treeUri = uri,
+                recursive = recursive,
+                log = { line -> ui.post { log(line) } },
+                progress = { d, t -> ui.post { bar.setProgressCompat(if (t > 0) d * 100 / t else 0, true) } },
+                isCancelled = { cancelFlag.get() },
+                record = { ops.add(it) },
+                rootDocId = dir
+            )
+            try {
+                Journal.append(contentResolver, uri, "智能分类", ops)
+            } catch (t: Throwable) {
+                ui.post { log("⚠️ 日志写入失败: ${t.message}") }
+            }
+            ui.post { log("🎉 移动 ${stats.moved} 个，跳过 ${stats.skipped} 个") }
+        }
+    }
+
+    // ---------------- 查重 ----------------
+
+    private fun startFindDuplicates() {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        runTask("精确查重") {
+            val groups = DuplicateFinder.find(
+                cr = contentResolver,
+                treeUri = uri,
+                rootDocId = dir,
+                recursive = cbRecursive.isChecked,
+                log = { line -> ui.post { log(line) } },
+                progress = { d, t -> ui.post { bar.setProgressCompat(if (t > 0) d * 100 / t else 0, true) } },
+                isCancelled = { cancelFlag.get() }
+            )
+            ui.post {
+                if (groups.isEmpty()) {
+                    toast("没有发现完全重复的文件")
+                } else {
+                    showSelectableDialog(
+                        "发现 ${groups.size} 组重复文件",
+                        groups.map { g -> "${fmt(g.files[0].size)} × ${g.files.size}" to g.files }
+                    )
+                }
+            }
+        }
+    }
+
+    // ---------------- 相似图 ----------------
+
+    private fun showSimilarDialog() {
+        val levels = SimilarImages.Level.values()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("相似图片检测")
+            .setItems(levels.map { it.label }.toTypedArray()) { _, which ->
+                startFindSimilar(levels[which])
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun startFindSimilar(level: SimilarImages.Level) {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        runTask("相似图检测（${level.label}）") {
+            val groups = SimilarImages.find(
+                cr = contentResolver,
+                treeUri = uri,
+                rootDocId = dir,
+                recursive = cbRecursive.isChecked,
+                level = level,
+                log = { line -> ui.post { log(line) } },
+                progress = { d, t -> ui.post { bar.setProgressCompat(if (t > 0) d * 100 / t else 0, true) } },
+                isCancelled = { cancelFlag.get() }
+            )
+            ui.post {
+                if (groups.isEmpty()) toast("没有找到相似图片")
+                else showSelectableDialog(
+                    "找到 ${groups.size} 组相似图片",
+                    groups.map { g -> "${g.files.size} 张可能重复" to g.files }
+                )
+            }
+        }
+    }
+
+    /** 分组勾选面板：每组默认只留第一个 */
+    private fun showSelectableDialog(title: String, groups: List<Pair<String, List<DocEntry>>>) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val checks = ArrayList<Pair<MaterialCheckBox, DocEntry>>()
+        groups.forEachIndexed { gi, (label, files) ->
+            box.addView(TextView(this).apply {
+                text = "第 ${gi + 1} 组 · $label"
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(10), 0, dp(2))
+            })
+            files.forEachIndexed { fi, f ->
+                val cb = MaterialCheckBox(this).apply {
+                    text = if (fi == 0) "${f.name}（默认保留）" else f.name
+                    textSize = 12.5f
+                    isChecked = fi != 0
+                }
+                box.addView(cb)
+                checks.add(cb to f)
+            }
+        }
+        val scroll = ScrollView(this).apply { addView(box) }
+        scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(340))
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .setPositiveButton("删除选中") { _, _ ->
+                val targets = checks.filter { it.first.isChecked }.map { it.second }
+                if (targets.isEmpty()) toast("未选中任何文件") else deleteFiles(targets)
+            }
+            .show()
+    }
+
+    private fun deleteFiles(targets: List<DocEntry>) {
+        if (!busy.compareAndSet(false, true)) {
+            toast("已有任务在运行")
+            return
+        }
+        setRunning(true)
+        log("▶ 删除 ${targets.size} 个文件")
+        io.execute {
+            var ok = 0
+            var fail = 0
+            var freed = 0L
+            targets.forEachIndexed { i, f ->
+                if (cancelFlag.get()) return@forEachIndexed
+                if (FileOps.delete(contentResolver, f.uri)) {
+                    ok++
+                    freed += maxOf(0L, f.size)
+                } else fail++
+                ui.post { bar.setProgressCompat((i + 1) * 100 / targets.size, true) }
+            }
+            ui.post {
+                log("🎉 删除 $ok 个，失败 $fail 个，释放 ${fmt(freed)}")
+                setRunning(false)
+                busy.set(false)
+                loadDir()
+            }
+        }
+    }
+
+    // ---------------- 按日期归档 ----------------
+
+    private fun startArchive() {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        var rename = false
+        MaterialAlertDialogBuilder(this)
+            .setTitle("按拍摄日期归档")
+            .setMultiChoiceItems(arrayOf("同时按拍摄时间重命名（IMG_20240115_143022.jpg）"), null) { _, which, checked ->
+                if (which == 0) rename = checked
+            }
+            .setMessage("会按 EXIF 拍摄时间建 年/月 目录；没有 EXIF 的用修改时间。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("开始") { _, _ ->
+                runTask("按日期归档") {
+                    val ops = ArrayList<Journal.Item>()
+                    val stats = DateArchiver.archive(
+                        cr = contentResolver,
+                        treeUri = uri,
+                        recursive = cbRecursive.isChecked,
+                        renameByDate = rename,
+                        log = { line -> ui.post { log(line) } },
+                        progress = { d, t -> ui.post { bar.setProgressCompat(if (t > 0) d * 100 / t else 0, true) } },
+                        isCancelled = { cancelFlag.get() },
+                        record = { ops.add(it) },
+                        rootDocId = dir
+                    )
+                    try {
+                        Journal.append(contentResolver, uri, "按日期归档", ops)
+                    } catch (t: Throwable) {
+                        ui.post { log("⚠️ 日志写入失败: ${t.message}") }
+                    }
+                    ui.post { log("🎉 归档 ${stats.moved} 个，跳过 ${stats.skipped} 个，无 EXIF ${stats.noExif} 个") }
+                }
+            }
+            .show()
+    }
+
+    // ---------------- 图片压缩 ----------------
+
+    private fun showCompressDialog() {
+        val sizes = listOf("最长边 1280 px" to 1280, "1920 px" to 1920, "2560 px" to 2560, "保持原尺寸" to 99999)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("图片压缩：选择尺寸")
+            .setItems(sizes.map { it.first }.toTypedArray()) { _, which ->
+                val maxSize = sizes[which].second
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("输出方式")
+                    .setItems(arrayOf("另存为新文件（安全）", "替换原图（不可撤销）")) { _, mode ->
+                        startCompress(maxSize, replace = mode == 1)
+                    }
+                    .show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun startCompress(maxSize: Int, replace: Boolean) {
+        val uri = treeUri ?: return
+        val list = targets().filter { SimilarImages.isImage(it.name) }
+        if (list.isEmpty()) {
+            toast("当前没有图片可压缩")
+            return
+        }
+        runTask("图片压缩（${list.size} 张）") {
+            var saved = 0L
+            var ok = 0
+            var fail = 0
+            list.forEachIndexed { i, f ->
+                if (cancelFlag.get()) return@forEachIndexed
+                try {
+                    val dot = f.name.lastIndexOf('.')
+                    val stem = if (dot > 0) f.name.substring(0, dot) else f.name
+                    var before: Long
+                    if (replace) {
+                        val tempName = FileOps.TEMP_PREFIX + "cmp_" + f.name.take(50)
+                        val temp = FileOps.createFile(contentResolver, uri, f.parentDocId, tempName, "image/jpeg")
+                        val out = contentResolver.openOutputStream(temp, "wt") ?: throw IllegalStateException("无法写临时文件")
+                        val r = out.use {
+                            ImageCompressor.compressTo(contentResolver, f.uri, maxSize, 82, false, it)
+                        }
+                        before = r.before
+                        if (r.after >= before) {
+                            FileOps.delete(contentResolver, temp)
+                        } else {
+                            FileOps.swapIn(contentResolver, uri, f, temp)
+                            saved += before - r.after
+                            ok++
+                        }
+                    } else {
+                        val name = FileOps.uniqueName(
+                            "${stem}_compressed.jpg",
+                            entries.map { it.name.lowercase() }.toSet()
+                        )
+                        val dest = FileOps.createFile(contentResolver, uri, f.parentDocId, name, "image/jpeg")
+                        val out = contentResolver.openOutputStream(dest, "wt") ?: throw IllegalStateException("无法写文件")
+                        val r = out.use {
+                            ImageCompressor.compressTo(contentResolver, f.uri, maxSize, 82, false, it)
+                        }
+                        before = r.before
+                        saved += r.saved
+                        ok++
+                    }
+                } catch (t: Throwable) {
+                    fail++
+                    ui.post { log("✖ ${f.name}: ${t.message}") }
+                }
+                ui.post { bar.setProgressCompat((i + 1) * 100 / list.size, true) }
+            }
+            ui.post { log("🎉 压缩 $ok 张，失败 $fail 张，节省约 ${fmt(saved)}") }
+        }
+    }
+
+    // ---------------- EXIF 剥离 ----------------
+
+    private fun startStripExif() {
+        val uri = treeUri ?: return
+        val list = targets().filter { it.name.lowercase().endsWith(".jpg") || it.name.lowercase().endsWith(".jpeg") }
+        if (list.isEmpty()) {
+            toast("当前没有 JPEG 图片")
+            return
+        }
+        runTask("去 EXIF（${list.size} 张）") {
+            var ok = 0
+            var fail = 0
+            val taken = entries.map { it.name.lowercase() }.toMutableSet()
+            list.forEachIndexed { i, f ->
+                if (cancelFlag.get()) return@forEachIndexed
+                try {
+                    val dot = f.name.lastIndexOf('.')
+                    val stem = if (dot > 0) f.name.substring(0, dot) else f.name
+                    val name = FileOps.uniqueName("${stem}_noexif.jpg", taken)
+                    taken.add(name.lowercase())
+                    val dest = FileOps.createFile(contentResolver, uri, f.parentDocId, name, "image/jpeg")
+                    val input = contentResolver.openInputStream(f.uri) ?: throw IllegalStateException("无法读取")
+                    val out = contentResolver.openOutputStream(dest, "wt") ?: throw IllegalStateException("无法写入")
+                    val removed = input.use { ins -> out.use { os -> ExifUtil.strip(ins, os) } }
+                    ok++
+                    ui.post { log("✔ ${f.name} → $name（移除 $removed 段元数据）") }
+                } catch (t: Throwable) {
+                    fail++
+                    ui.post { log("✖ ${f.name}: ${t.message}") }
+                }
+                ui.post { bar.setProgressCompat((i + 1) * 100 / list.size, true) }
+            }
+            ui.post { log("🎉 完成 $ok 张，失败 $fail 张") }
+        }
+    }
+
+    // ---------------- 重命名 ----------------
+
+    private fun showRenameDialog() {
+        val uri = treeUri ?: return
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val etPrefix = EditText(this).apply { hint = "前缀，可留空"; textSize = 14f }
+        val cbDate = MaterialCheckBox(this).apply { text = "加文件修改日期 yyyyMMdd"; isChecked = true }
+        val cbIndex = MaterialCheckBox(this).apply { text = "加序号 01、02…"; isChecked = true }
+        box.addView(etPrefix)
+        box.addView(cbDate)
+        box.addView(cbIndex)
+        box.addView(TextView(this).apply {
+            text = "结果示例：旅行_20240101_01_原名.jpg（执行前会先预览）"
+            textSize = 11f
+            alpha = 0.7f
+        })
+        MaterialAlertDialogBuilder(this)
+            .setTitle("批量重命名")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("下一步") { _, _ ->
+                val prefix = etPrefix.text.toString().trim()
+                if (prefix.isEmpty() && !cbDate.isChecked && !cbIndex.isChecked) {
+                    toast("请至少设置一项规则")
+                    return@setPositiveButton
+                }
+                if (BatchRenamer.containsIllegal(prefix)) {
+                    toast("前缀含非法字符")
+                    return@setPositiveButton
+                }
+                buildRenamePlan(uri, BatchRenamer.Options(prefix, cbDate.isChecked, cbIndex.isChecked))
+            }
+            .show()
+    }
+
+    private fun buildRenamePlan(uri: Uri, options: BatchRenamer.Options) {
+        runTask("生成重命名计划") {
+            val files = targets()
+            if (files.isEmpty()) {
+                ui.post { log("没有可重命名的文件") }
+                return@runTask
+            }
+            val plan = BatchRenamer
+                .buildPlan(files, options, entries.map { it.name }.toSet())
+                .filter { it.oldName != it.newName }
+            if (plan.isEmpty()) {
+                ui.post { log("没有文件名需要变更") }
+                return@runTask
+            }
+            ui.post { showRenamePreview(plan) }
+        }
+    }
+
+    private fun showRenamePreview(plan: List<BatchRenamer.PlanItem>) {
+        val shown = plan.take(40).joinToString("\n") { "${it.oldName}\n  → ${it.newName}" } +
+            if (plan.size > 40) "\n… 另有 ${plan.size - 40} 条" else ""
+        val tv = TextView(this).apply {
+            text = shown
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320))
+        MaterialAlertDialogBuilder(this)
+            .setTitle("确认重命名 ${plan.size} 个文件")
+            .setView(scroll)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("执行") { _, _ -> applyRename(plan) }
+            .show()
+    }
+
+    private fun applyRename(plan: List<BatchRenamer.PlanItem>) {
+        val uri = treeUri ?: return
+        runTask("批量重命名") {
+            val ops = ArrayList<Journal.Item>()
+            val (ok, fail) = BatchRenamer.apply(
+                contentResolver,
+                plan,
+                log = { line -> ui.post { log(line) } },
+                progress = { d, t -> ui.post { bar.setProgressCompat(if (t > 0) d * 100 / t else 0, true) } },
+                isCancelled = { cancelFlag.get() },
+                record = { ops.add(it) }
+            )
+            try {
+                Journal.append(contentResolver, uri, "批量重命名", ops)
+            } catch (t: Throwable) {
+                ui.post { log("⚠️ 日志写入失败: ${t.message}") }
+            }
+            ui.post { log("🎉 成功 $ok 个，失败 $fail 个") }
+        }
+    }
+
+    // ---------------- 换封面 ----------------
+
+    private fun showCoverPicker() {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        val files = entries.filter { !it.isDir && CoverChanger.kindOf(it.name) != null }
+        if (files.isEmpty()) {
+            toast("当前目录没有 MP3 或 EPUB")
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("选一个文件换封面")
+            .setItems(files.map { it.name }.toTypedArray()) { _, which ->
+                pendingCoverTarget = files[which]
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                try {
+                    startActivityForResult(intent, REQ_COVER)
+                } catch (e: Exception) {
+                    toast("无法打开图片选择器: ${e.message}")
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun applyCover(target: DocEntry, imageUri: Uri) {
+        val tree = treeUri ?: return
+        runTask("换封面：${target.name}") {
+            val cover = CoverArt.prepare(contentResolver, imageUri, 512)
+            ui.post { log("封面已压缩为 JPEG ${fmt(cover.size.toLong())}") }
+            val msg = CoverChanger.replace(contentResolver, tree, target, cover)
+            ui.post { log("🎉 ${target.name}：$msg") }
+        }
+    }
+
+    // ---------------- 撤销 ----------------
+
+    private fun showUndoDialog() {
+        val uri = treeUri ?: return
+        val tasks = try {
+            Journal.tasks(contentResolver, uri)
+        } catch (t: Throwable) {
+            toast("读取日志失败: ${t.message}")
+            return
+        }
+        if (tasks.isEmpty()) {
+            toast("还没有可撤销的记录")
+            return
+        }
+        val df = SimpleDateFormat("MM-dd HH:mm", Locale.ROOT)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("选择要撤销的任务")
+            .setItems(tasks.map { "${df.format(Date(it.time))} · ${it.title} · ${it.undoable}/${it.total}" }.toTypedArray()) { _, which ->
+                val task = tasks[which]
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("撤销：${task.title}")
+                    .setMessage("将反向执行 ${task.undoable} 个操作（搬回原处 / 改回原名）。删除与换封面无法撤销。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("撤销") { _, _ ->
+                        runTask("撤销：${task.title}") {
+                            val (ok, fail) = Journal.undo(contentResolver, uri, task.id) { line -> ui.post { log(line) } }
+                            ui.post { log("🎉 撤销成功 $ok 条，失败 $fail 条") }
+                        }
+                    }
+                    .show()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    // ---------------- 杂项 ----------------
+
+    private fun fmt(bytes: Long): String {
         if (bytes < 1024) return "$bytes B"
         val units = arrayOf("KB", "MB", "GB", "TB")
         var v = bytes.toDouble() / 1024
@@ -646,15 +975,6 @@ class MainActivity : Activity() {
         }
         return String.format(Locale.ROOT, "%.1f %s", v, units[i])
     }
-
-    private fun log(line: String) {
-        logLines.add(line)
-        if (logLines.size > 400) logLines.subList(0, logLines.size - 400).clear()
-        tvLog.text = logLines.joinToString("\n")
-        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
-    }
-
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     override fun onDestroy() {
         cancelFlag.set(true)

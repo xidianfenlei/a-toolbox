@@ -56,7 +56,8 @@ object BatchRenamer {
         plan: List<PlanItem>,
         log: (String) -> Unit,
         progress: (Int, Int) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        record: ((Journal.Item) -> Unit)? = null
     ): Pair<Int, Int> {
         var ok = 0
         var fail = 0
@@ -67,6 +68,16 @@ object BatchRenamer {
             }
             if (FileOps.rename(cr, item.entry.uri, item.newName)) {
                 ok++
+                record?.invoke(
+                    Journal.Item(
+                        Journal.TYPE_RENAME,
+                        item.entry.documentId,
+                        item.entry.parentDocId,
+                        item.oldName,
+                        item.entry.parentDocId,
+                        item.newName
+                    )
+                )
                 log("✔ ${item.oldName} → ${item.newName}")
             } else {
                 fail++

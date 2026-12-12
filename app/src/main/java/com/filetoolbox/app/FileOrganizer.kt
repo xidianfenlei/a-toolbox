@@ -33,10 +33,12 @@ object FileOrganizer {
         recursive: Boolean,
         log: (String) -> Unit,
         progress: (Int, Int) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        record: ((Journal.Item) -> Unit)? = null,
+        rootDocId: String? = null
     ): Stats {
         val stats = Stats()
-        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootId = rootDocId ?: DocumentsContract.getTreeDocumentId(treeUri)
         val files = FileOps.collectFiles(cr, treeUri, rootId, recursive, CATEGORY_NAMES)
         val scope = if (recursive) "（含子文件夹）" else "（仅第一层）"
         log("📂 扫描到 ${files.size} 个文件$scope，已跳过隐藏文件与临时文件")
@@ -65,6 +67,9 @@ object FileOrganizer {
                 val target = FileOps.uniqueName(f.name, taken)
                 FileOps.move(cr, treeUri, f, dirId, target)
                 taken.add(target.lowercase(Locale.ROOT))
+                record?.invoke(
+                    Journal.Item(Journal.TYPE_MOVE, f.documentId, f.parentDocId, f.name, dirId, target)
+                )
                 stats.moved++
                 log("✔ ${f.name} → $cat/$target")
             } catch (t: Throwable) {
