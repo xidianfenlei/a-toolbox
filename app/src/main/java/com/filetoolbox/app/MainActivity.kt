@@ -158,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         etSearch = EditText(this).apply {
             hint = "搜索当前目录"
             textSize = 14f
-            singleLine = true
+            setSingleLine()
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
