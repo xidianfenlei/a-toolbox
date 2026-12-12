@@ -112,6 +112,12 @@ class MainActivity : AppCompatActivity() {
         })
         header.addView(MaterialButton(this).apply {
             backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+            text = "✔ 自检"
+            isAllCaps = false
+            setOnClickListener { runSelfTest() }
+        })
+        header.addView(MaterialButton(this).apply {
+            backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
             text = "↩ 撤销"
             isAllCaps = false
             setOnClickListener { showUndoDialog() }
@@ -158,7 +164,7 @@ class MainActivity : AppCompatActivity() {
         etSearch = EditText(this).apply {
             hint = "搜索当前目录"
             textSize = 14f
-            singleLine = true
+            setSingleLine()
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
@@ -924,6 +930,19 @@ class MainActivity : AppCompatActivity() {
             ui.post { log("封面已压缩为 JPEG ${fmt(cover.size.toLong())}") }
             val msg = CoverChanger.replace(contentResolver, tree, target, cover)
             ui.post { log("🎉 ${target.name}：$msg") }
+        }
+    }
+
+    // ---------------- 内置自检 ----------------
+
+    private fun runSelfTest() {
+        runTask("内置自检") {
+            val (ok, fail) = SelfTest.run(cacheDir, contentResolver) { line -> ui.post { log(line) } }
+            ui.post {
+                if (fail == 0) log("🎉 自检全部通过（$ok 项）")
+                else log("⚠️ 自检完成：通过 $ok 项，失败 $fail 项")
+                log("提示：自检不涉及目录权限，分类/查重/撤销仍建议实际点一遍")
+            }
         }
     }
 

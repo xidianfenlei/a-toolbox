@@ -1,0 +1,12 @@
+# 构建产物
+*.apk
+*.aab
+*.zip
+build/
+.gradle/
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store

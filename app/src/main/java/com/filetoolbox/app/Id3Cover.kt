@@ -18,7 +18,12 @@ object Id3Cover {
     /** 把带新封面的完整 MP3 写入 out（源文件只读不写） */
     fun writeWithCover(cr: ContentResolver, srcUri: Uri, cover: ByteArray, out: OutputStream) {
         val input = cr.openInputStream(srcUri) ?: throw IOException("无法读取源文件")
-        input.use { ins ->
+        input.use { writeWithCover(it, cover, out) }
+    }
+
+    /** 从任意输入流改写（自测与内部调用共用） */
+    fun writeWithCover(ins: java.io.InputStream, cover: ByteArray, out: OutputStream) {
+        run {
             val head = ByteArray(10)
             val n = readFully(ins, head, 10)
             val hasTag = n == 10 && head[0].toInt() == 0x49 && head[1].toInt() == 0x44 && head[2].toInt() == 0x33

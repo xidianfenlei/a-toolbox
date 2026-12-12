@@ -5,6 +5,7 @@ import android.net.Uri
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -23,11 +24,14 @@ object EpubCover {
     private class Item(val name: String, val data: ByteArray)
 
     fun writeWithCover(cr: ContentResolver, srcUri: Uri, cover: ByteArray, out: OutputStream) {
+        val input = cr.openInputStream(srcUri) ?: throw IOException("无法读取 EPUB")
+        input.use { writeWithCover(it, cover, out) }
+    }
+
+    fun writeWithCover(input: InputStream, cover: ByteArray, out: OutputStream) {
         val items = ArrayList<Item>()
         var total = 0L
-        val zis = ZipInputStream(
-            BufferedInputStream(cr.openInputStream(srcUri) ?: throw IOException("无法读取 EPUB"))
-        )
+        val zis = ZipInputStream(BufferedInputStream(input))
         zis.use { z ->
             while (true) {
                 val e = z.nextEntry ?: break

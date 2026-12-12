@@ -76,7 +76,7 @@ object Journal {
             if (p.size < 10 || p[0] != "v1") continue
             byId.getOrPut(p[1]) { mutableListOf() }.add(p.toTypedArray())
         }
-        return byId.entries.takeLast(KEEP_TASKS).reversed().map { (id, rows) ->
+        return byId.entries.toList().takeLast(KEEP_TASKS).reversed().map { (id, rows) ->
             val undoable = rows.count { it[4] == TYPE_MOVE || it[4] == TYPE_RENAME }
             Task(
                 id = id,
