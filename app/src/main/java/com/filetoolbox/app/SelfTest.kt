@@ -110,8 +110,8 @@ object SelfTest {
             val same = java.lang.Long.bitCount(ha xor hb)
             val diff = java.lang.Long.bitCount(ha xor hc)
             require(same == 0) { "相同图距离应为 0，实际 $same" }
-            require(diff > 6) { "不同图距离应明显更大，实际 $diff" }
-            "相同图距离 $same，不同图距离 $diff"
+            require(diff >= 32) { "不同图距离应明显更大，实际 $diff" }
+            "相同图距离 $same，镜像图距离 $diff"
         }
 
         check("重命名计划生成") {
@@ -284,7 +284,8 @@ object SelfTest {
         val bmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
         for (y in 0 until 32) {
             for (x in 0 until 32) {
-                val v = if (variant == 0) (x * 8) else (y * 8)
+                // variant 0：左暗右亮；variant 1：左亮右暗（镜像），两者指纹必须差异巨大
+                val v = if (variant == 0) (x * 8) else ((31 - x) * 8)
                 bmp.setPixel(x, y, Color.rgb(v, v, v))
             }
         }

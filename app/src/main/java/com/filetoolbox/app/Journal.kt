@@ -18,7 +18,7 @@ import java.util.UUID
  */
 object Journal {
 
-    private const val DIR = "._filetoolbox"
+    const val DIR = "._filetoolbox"
     private const val FILE = "journal.tsv"
     private const val KEEP_TASKS = 10
     private const val MAX_LINES = 20000

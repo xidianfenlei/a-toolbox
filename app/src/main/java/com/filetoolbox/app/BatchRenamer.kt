@@ -7,7 +7,16 @@ import java.util.Locale
 
 object BatchRenamer {
 
-    data class Options(val prefix: String, val addDate: Boolean, val addIndex: Boolean)
+    data class Options(
+        val prefix: String,
+        val addDate: Boolean,
+        val addIndex: Boolean,
+        val find: String = "",
+        val replace: String = "",
+        val useRegex: Boolean = false,
+        val caseMode: Int = 0,          // 0 不变 / 1 小写 / 2 大写
+        val stripSpaces: Boolean = false
+    )
 
     data class PlanItem(val entry: DocEntry, val oldName: String, val newName: String)
 
@@ -41,8 +50,28 @@ object BatchRenamer {
             if (options.addIndex) parts.add((i + 1).toString().padStart(width, '0'))
 
             val dot = f.name.lastIndexOf('.')
-            val stem = if (dot > 0) f.name.substring(0, dot) else f.name
+            val stemRaw = if (dot > 0) f.name.substring(0, dot) else f.name
             val ext = if (dot > 0) f.name.substring(dot) else ""
+
+            // 先对原名做查找替换 / 去空格 / 大小写，再拼前缀与序号
+            var stem = stemRaw
+            if (options.find.isNotEmpty()) {
+                stem = if (options.useRegex) {
+                    try {
+                        Regex(options.find).replace(stem, options.replace)
+                    } catch (e: Exception) {
+                        stem
+                    }
+                } else {
+                    stem.replace(options.find, options.replace)
+                }
+            }
+            if (options.stripSpaces) stem = stem.replace(" ", "").replace("\u3000", "")
+            when (options.caseMode) {
+                1 -> stem = stem.lowercase(Locale.ROOT)
+                2 -> stem = stem.uppercase(Locale.ROOT)
+            }
+
             val base = if (parts.isEmpty()) stem else parts.joinToString("_") + "_" + stem
             val target = FileOps.uniqueName("$base$ext", taken)
             taken.add(target.lowercase(Locale.ROOT))

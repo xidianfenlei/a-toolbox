@@ -80,6 +80,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(buildUi())
 
         val saved = prefs.getString(KEY_TREE, null)
+        if (!prefs.getBoolean("welcome_shown", false)) showWelcome()
         if (saved == null) {
             log("请先点「选择」授权一个目录")
             tvPath.text = "未选择目录"
@@ -115,6 +116,13 @@ class MainActivity : AppCompatActivity() {
             text = "✔ 自检"
             isAllCaps = false
             setOnClickListener { runSelfTest() }
+        })
+        header.addView(MaterialButton(this).apply {
+            backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+            text = "?"
+            isAllCaps = false
+            minWidth = 0
+            setOnClickListener { showHelp() }
         })
         header.addView(MaterialButton(this).apply {
             backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
@@ -285,6 +293,14 @@ class MainActivity : AppCompatActivity() {
                 "去 EXIF" to { startStripExif() }
             )
         ))
+        grid.addView(makeRow(
+            listOf(
+                "规则" to { showRulesDialog() },
+                "分析" to { runStorageAnalysis() },
+                "ID3" to { showId3Dialog() },
+                "更多" to { showMoreMenu() }
+            )
+        ))
         root.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(6) })
 
         return root
@@ -358,7 +374,12 @@ class MainActivity : AppCompatActivity() {
             else -> filtered.sortedWith(compareByDescending<DocEntry> { it.isDir }.thenBy { it.name.lowercase() })
         }
         adapter.submit(sorted, selection)
-        tvStatus.text = "共 ${sorted.size} 项" + if (selection.isEmpty()) "" else " · 已选 ${selection.size} 项"
+        tvStatus.text = when {
+            sorted.isEmpty() && keyword.isNotBlank() -> "没有匹配「$keyword」的文件"
+            sorted.isEmpty() -> "这个文件夹是空的，或还没选择目录"
+            selection.isEmpty() -> "共 ${sorted.size} 项 · 长按可多选"
+            else -> "共 ${sorted.size} 项 · 已选 ${selection.size} 项"
+        }
     }
 
     private fun ext(name: String): String {
@@ -993,6 +1014,403 @@ class MainActivity : AppCompatActivity() {
             i++
         }
         return String.format(Locale.ROOT, "%.1f %s", v, units[i])
+    }
+
+    // ---------------- 帮助与首次引导 ----------------
+
+    private fun showWelcome() {
+        val tv = TextView(this).apply {
+            text = Help.WELCOME
+            textSize = 12f
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(420))
+        MaterialAlertDialogBuilder(this)
+            .setTitle("第一次使用")
+            .setView(scroll)
+            .setPositiveButton("选择文件夹") { _, _ -> pickFolder() }
+            .setNegativeButton("稍后再说", null)
+            .show()
+        prefs.edit().putBoolean("welcome_shown", true).apply()
+    }
+
+    private fun showHelp() {
+        val tv = TextView(this).apply {
+            text = Help.fullText()
+            textSize = 11.5f
+            setTextIsSelectable(true)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(440))
+        MaterialAlertDialogBuilder(this)
+            .setTitle("使用说明")
+            .setView(scroll)
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
+    // ---------------- 规则引擎 ----------------
+
+    private fun kindLabel(kind: String): String = when (kind) {
+        Rules.KIND_WILDCARD -> "通配符"
+        Rules.KIND_REGEX -> "正则"
+        else -> "后缀"
+    }
+
+    private fun showRulesDialog() {
+        val rules = Rules.load(this)
+        val labels = rules.map { r ->
+            (if (r.enabled) "✓ " else "✗ ") + "${r.name} → ${r.target}\n      ${kindLabel(r.kind)}：${r.pattern}"
+        }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("分类规则（点一条可编辑）")
+            .setItems(labels) { _, which -> editRule(rules, which) }
+            .setPositiveButton("新增") { _, _ -> editRule(rules, -1) }
+            .setNeutralButton("执行整理") { _, _ -> runRules() }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun editRule(rules: MutableList<Rules.Rule>, index: Int) {
+        val current = if (index in rules.indices) rules[index]
+        else Rules.Rule(System.currentTimeMillis(), "", Rules.KIND_EXT, "", "")
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val etName = EditText(this).apply { hint = "规则名，如 图片"; setText(current.name); textSize = 14f }
+        val spKind = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("后缀列表", "通配符", "正则")
+            )
+            setSelection(
+                when (current.kind) {
+                    Rules.KIND_WILDCARD -> 1
+                    Rules.KIND_REGEX -> 2
+                    else -> 0
+                }
+            )
+        }
+        val etPattern = EditText(this).apply { hint = "jpg,png,heic"; setText(current.pattern); textSize = 14f }
+        val etTarget = EditText(this).apply { hint = "IMAGE 或 照片/{yyyy}/{MM}"; setText(current.target); textSize = 14f }
+        val cbEnabled = MaterialCheckBox(this).apply { text = "启用这条规则"; isChecked = current.enabled }
+
+        fun label(t: String) = TextView(this).apply { text = t; textSize = 11f; alpha = 0.7f }
+
+        box.addView(label("名称")); box.addView(etName)
+        box.addView(label("匹配方式")); box.addView(spKind)
+        box.addView(label("匹配内容")); box.addView(etPattern)
+        box.addView(label("目标路径，支持 {yyyy} {MM} {dd} {name} {ext}")); box.addView(etTarget)
+        box.addView(cbEnabled)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(if (index >= 0) "编辑规则" else "新增规则")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val kind = when (spKind.selectedItemPosition) {
+                    1 -> Rules.KIND_WILDCARD
+                    2 -> Rules.KIND_REGEX
+                    else -> Rules.KIND_EXT
+                }
+                val rule = Rules.Rule(
+                    id = current.id,
+                    name = etName.text.toString().ifBlank { "规则" },
+                    kind = kind,
+                    pattern = etPattern.text.toString(),
+                    target = etTarget.text.toString().ifBlank { "OTHER" },
+                    enabled = cbEnabled.isChecked
+                )
+                if (index in rules.indices) rules[index] = rule else rules.add(rule)
+                Rules.save(this, rules)
+                toast("已保存，共 ${rules.size} 条规则")
+            }
+            .show()
+    }
+
+    private fun runRules() {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        val rules = Rules.load(this)
+        runTask("按规则整理") {
+            val ops = ArrayList<Journal.Item>()
+            val stats = Rules.organize(
+                contentResolver, uri, dir, cbRecursive.isChecked, rules,
+                { line -> ui.post { log(line) } },
+                { d, t -> ui.post { bar.setProgressCompat(if (t > 0) d * 100 / t else 0, true) } },
+                { cancelFlag.get() },
+                { ops.add(it) }
+            )
+            try {
+                Journal.append(contentResolver, uri, "按规则整理", ops)
+            } catch (t: Throwable) {
+                ui.post { log("⚠️ 日志写入失败: ${t.message}") }
+            }
+            ui.post { log("🎉 移动 ${stats.moved}，跳过 ${stats.skipped}，未匹配 ${stats.unmatched}") }
+        }
+    }
+
+    // ---------------- 存储分析 ----------------
+
+    private fun runStorageAnalysis() {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        runTask("存储分析") {
+            val report = StorageAnalyzer.analyze(
+                contentResolver, uri, dir,
+                { line -> ui.post { log(line) } },
+                { _, _ -> },
+                { cancelFlag.get() }
+            )
+            ui.post { showAnalysis(report) }
+        }
+    }
+
+    private fun showAnalysis(r: StorageAnalyzer.Report) {
+        val sb = StringBuilder()
+        sb.append("总计 ").append(fmt(r.totalBytes)).append("，").append(r.totalFiles).append(" 个文件\n\n")
+        if (r.dirs.isNotEmpty()) {
+            sb.append("目录占用前 10：\n")
+            r.dirs.take(10).forEach { sb.append("  ").append(fmt(it.bytes)).append("  ").append(it.path).append("（").append(it.files).append(" 个）\n") }
+            sb.append('\n')
+        }
+        if (r.topFiles.isNotEmpty()) {
+            sb.append("最大文件前 10：\n")
+            r.topFiles.take(10).forEach { sb.append("  ").append(fmt(it.size)).append("  ").append(it.name).append('\n') }
+            sb.append('\n')
+        }
+        if (r.zeroFiles.isNotEmpty()) sb.append("0 字节文件：").append(r.zeroFiles.size).append(" 个\n")
+        if (r.emptyDirs.isNotEmpty()) {
+            sb.append("空目录：").append(r.emptyDirs.size).append(" 个\n")
+            r.emptyDirs.take(10).forEach { sb.append("  ").append(it).append('\n') }
+        }
+        if (r.dirs.isEmpty() && r.topFiles.isEmpty()) sb.append("这个目录里没有文件。")
+
+        val tv = TextView(this).apply {
+            text = sb.toString()
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(420))
+        MaterialAlertDialogBuilder(this)
+            .setTitle("存储分析")
+            .setView(scroll)
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
+    // ---------------- 批量 ID3 ----------------
+
+    private fun showId3Dialog() {
+        val uri = treeUri ?: return
+        val list = targets().filter { it.name.lowercase().endsWith(".mp3") }
+        if (list.isEmpty()) {
+            toast("当前没有 MP3 文件")
+            return
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val etAlbum = EditText(this).apply { hint = "专辑（留空不改）"; textSize = 14f }
+        val etArtist = EditText(this).apply { hint = "艺术家（留空不改）"; textSize = 14f }
+        val etTrack = EditText(this).apply {
+            hint = "起始音轨号，如 1（留空不改）"
+            textSize = 14f
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+        box.addView(etAlbum)
+        box.addView(etArtist)
+        box.addView(etTrack)
+        box.addView(TextView(this).apply {
+            text = "共 ${list.size} 个 MP3；音轨号按文件名顺序自动递增。封面不会被动。"
+            textSize = 11f
+            alpha = 0.7f
+        })
+        MaterialAlertDialogBuilder(this)
+            .setTitle("批量修改 ID3 标签")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("执行") { _, _ ->
+                val album = etAlbum.text.toString().trim().ifEmpty { null }
+                val artist = etArtist.text.toString().trim().ifEmpty { null }
+                val start = etTrack.text.toString().trim().toIntOrNull()
+                if (album == null && artist == null && start == null) {
+                    toast("至少填一项")
+                    return@setPositiveButton
+                }
+                startId3(uri, list, album, artist, start)
+            }
+            .show()
+    }
+
+    private fun startId3(uri: Uri, list: List<DocEntry>, album: String?, artist: String?, trackStart: Int?) {
+        runTask("批量改 ID3") {
+            var ok = 0
+            var fail = 0
+            list.forEachIndexed { i, f ->
+                if (cancelFlag.get()) return@forEachIndexed
+                try {
+                    val track = trackStart?.let { (it + i).toString().padStart(2, '0') }
+                    val tags = Id3Editor.Tags(artist = artist, album = album, track = track)
+                    val tempName = FileOps.TEMP_PREFIX + "id3_" + f.name.take(40)
+                    val temp = FileOps.createFile(
+                        contentResolver, uri, f.parentDocId, tempName,
+                        if (f.mime.isBlank()) "audio/mpeg" else f.mime
+                    )
+                    val out = contentResolver.openOutputStream(temp, "wt")
+                        ?: throw IllegalStateException("无法写临时文件")
+                    out.use { Id3Editor.writeWithTags(contentResolver, f.uri, tags, it) }
+
+                    val checkId = when {
+                        album != null -> "TALB"
+                        artist != null -> "TPE1"
+                        else -> "TRCK"
+                    }
+                    if (!Id3Editor.hasFrame(contentResolver, temp, checkId)) {
+                        throw IllegalStateException("校验失败：缺少 $checkId")
+                    }
+                    if (!FileOps.swapIn(contentResolver, uri, f, temp)) {
+                        throw IllegalStateException("替换原文件失败")
+                    }
+                    ok++
+                    ui.post { log("✔ ${f.name}") }
+                } catch (t: Throwable) {
+                    fail++
+                    ui.post { log("✖ ${f.name}: ${t.message}") }
+                }
+                ui.post { bar.setProgressCompat((i + 1) * 100 / list.size, true) }
+            }
+            ui.post { log("🎉 成功 $ok 个，失败 $fail 个") }
+        }
+    }
+
+    // ---------------- 更多 ----------------
+
+    private fun showMoreMenu() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("更多")
+            .setItems(arrayOf("文本批处理（换行 / 编码）", "生成 SHA-256 清单", "用最近清单校验", "使用说明")) { _, which ->
+                when (which) {
+                    0 -> showTextBatch()
+                    1 -> runManifest()
+                    2 -> runVerify()
+                    else -> showHelp()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun isTextLike(name: String): Boolean {
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0) return false
+        val ext = name.substring(dot + 1).lowercase(Locale.ROOT)
+        return ext in setOf(
+            "txt", "md", "csv", "json", "xml", "html", "htm", "ini", "yaml", "yml",
+            "log", "kt", "java", "js", "ts", "css", "gradle", "properties", "srt"
+        )
+    }
+
+    private fun showTextBatch() {
+        val list = targets().filter { isTextLike(it.name) }
+        if (list.isEmpty()) {
+            toast("当前没有文本文件")
+            return
+        }
+        val endings = TextBatch.Ending.values()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("换行符（${list.size} 个文件）")
+            .setItems(endings.map { it.label }.toTypedArray()) { _, e ->
+                val encs = TextBatch.Enc.values()
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("编码")
+                    .setItems(encs.map { it.label }.toTypedArray()) { _, c ->
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle("BOM")
+                            .setItems(arrayOf("去掉 BOM", "保留 BOM")) { _, bom ->
+                                startTextBatch(list, TextBatch.Options(endings[e], encs[c], bom == 0))
+                            }
+                            .show()
+                    }
+                    .show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun startTextBatch(list: List<DocEntry>, options: TextBatch.Options) {
+        val uri = treeUri ?: return
+        runTask("文本批处理") {
+            var ok = 0
+            var fail = 0
+            val taken = entries.map { it.name.lowercase() }.toMutableSet()
+            list.forEachIndexed { i, f ->
+                if (cancelFlag.get()) return@forEachIndexed
+                try {
+                    val dot = f.name.lastIndexOf('.')
+                    val stem = if (dot > 0) f.name.substring(0, dot) else f.name
+                    val extPart = if (dot > 0) f.name.substring(dot) else ""
+                    val name = FileOps.uniqueName("${stem}_fixed$extPart", taken)
+                    taken.add(name.lowercase(Locale.ROOT))
+
+                    val dest = FileOps.createFile(contentResolver, uri, f.parentDocId, name, "text/plain")
+                    val bytes = (contentResolver.openInputStream(f.uri)
+                        ?: throw IllegalStateException("无法读取")).use { TextBatch.convert(it, options) }
+                    val out = contentResolver.openOutputStream(dest, "wt")
+                        ?: throw IllegalStateException("无法写入")
+                    out.use { it.write(bytes) }
+                    ok++
+                    ui.post { log("✔ ${f.name} → $name（${bytes.size} 字节）") }
+                } catch (t: Throwable) {
+                    fail++
+                    ui.post { log("✖ ${f.name}: ${t.message}") }
+                }
+                ui.post { bar.setProgressCompat((i + 1) * 100 / list.size, true) }
+            }
+            ui.post { log("🎉 完成 $ok 个，失败 $fail 个") }
+        }
+    }
+
+    private fun runManifest() {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        runTask("生成 SHA-256 清单") {
+            val (name, count) = Checksum.buildManifest(
+                contentResolver, uri, dir,
+                { line -> ui.post { log(line) } },
+                { _, _ -> },
+                { cancelFlag.get() }
+            )
+            ui.post {
+                if (count == 0) log("没有可校验的文件")
+                else log("🎉 已生成 $name，共 $count 条")
+            }
+        }
+    }
+
+    private fun runVerify() {
+        val uri = treeUri ?: return
+        val dir = currentDirId() ?: return
+        runTask("校验清单") {
+            val r = Checksum.verifyLatest(
+                contentResolver, uri, dir,
+                { line -> ui.post { log(line) } },
+                { cancelFlag.get() }
+            )
+            ui.post {
+                if (r == null) log("没有找到清单，请先执行「生成 SHA-256 清单」")
+                else log("🎉 一致 ${r.ok}，内容变化 ${r.changed}，缺失 ${r.missing}，清单外新增 ${r.extra}")
+            }
+        }
     }
 
     override fun onDestroy() {

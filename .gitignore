@@ -6,6 +6,11 @@ build/
 .gradle/
 local.properties
 
+# 签名与密钥（永远不要提交）
+*.jks
+*.keystore
+keystore.properties
+
 # IDE
 .idea/
 *.iml
