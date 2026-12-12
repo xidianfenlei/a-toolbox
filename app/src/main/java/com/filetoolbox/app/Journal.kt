@@ -20,6 +20,12 @@ object Journal {
 
     const val DIR = "._filetoolbox"
     private const val FILE = "journal.tsv"
+
+    /**
+     * 日志文件的 MIME。绝不能用 text/plain —— 多数 DocumentsProvider 会据此
+     * 自动给显示名补上 .txt，于是文件变成 journal.tsv.txt，下次按名字就找不到了。
+     */
+    private const val FILE_MIME = "application/octet-stream"
     private const val KEEP_TASKS = 10
     private const val MAX_LINES = 20000
 
@@ -163,21 +169,43 @@ object Journal {
             it.docId, it.parentDocId, it.name, it.destParentDocId, it.destName
         ).joinToString("\t")
 
-    private fun readLines(cr: ContentResolver, treeUri: Uri, dir: DocEntry): List<String> {
-        val file = FileOps.findChild(cr, treeUri, dir.documentId, FILE) ?: return emptyList()
-        return try {
-            val text = FileOps.readText(cr, file.uri)
-            text.split('\n').filter { it.isNotBlank() }
+    /**
+     * 列出目录下所有“看起来是日志”的文件。
+     * 兼容历史遗留命名：journal.tsv.txt / journal.tsv (1).txt / Journal.TSV 等。
+     * 按修改时间升序（旧的在前），保证多碎片合并后顺序正确。
+     */
+    private fun journalFiles(cr: ContentResolver, treeUri: Uri, dir: DocEntry): List<DocEntry> =
+        try {
+            FileOps.children(cr, treeUri, dir.documentId)
+                .filter { !it.isDir && it.name.lowercase().startsWith(FILE) }
+                .sortedWith(compareBy({ it.lastModified }, { it.name }))
         } catch (e: Exception) {
             emptyList()
         }
+
+    private fun readLines(cr: ContentResolver, treeUri: Uri, dir: DocEntry): List<String> {
+        val out = ArrayList<String>()
+        for (f in journalFiles(cr, treeUri, dir)) {
+            try {
+                out += FileOps.readText(cr, f.uri).split('\n').filter { it.isNotBlank() }
+            } catch (e: Exception) {
+                // 单个碎片坏了不影响其它碎片
+            }
+        }
+        return out.distinct()
     }
 
     private fun writeLines(cr: ContentResolver, treeUri: Uri, dir: DocEntry, text: String) {
-        val file = FileOps.findChild(cr, treeUri, dir.documentId, FILE)
-        val uri = file?.uri ?: FileOps.createFile(cr, treeUri, dir.documentId, FILE, "text/plain")
+        val existing = journalFiles(cr, treeUri, dir)
+        // 优先复用最早那个文件（保住系统给的真实名字），没有才新建
+        val uri = existing.firstOrNull()?.uri
+            ?: FileOps.createFile(cr, treeUri, dir.documentId, FILE, FILE_MIME)
         val out = cr.openOutputStream(uri, "wt") ?: return
         out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+        // 迁移：历史碎片已合并进这一个，删掉其余，避免每跑一次堆一个
+        for (f in existing) {
+            if (f.uri != uri) FileOps.delete(cr, f.uri)
+        }
     }
 
     /** 只保留最近 KEEP_TASKS 个任务的行 */

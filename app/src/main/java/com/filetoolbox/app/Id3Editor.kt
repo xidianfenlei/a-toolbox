@@ -55,6 +55,7 @@ object Id3Editor {
         if (tags.track != null) drop.add("TRCK")
 
         val kept = frames.filter { f -> String(f, 0, 4, Charsets.ISO_8859_1) !in drop }
+            .map { normalizeFrame(it, version) }
         val added = ArrayList<ByteArray>()
         tags.title?.let { added.add(textFrame("TIT2", it, version)) }
         tags.artist?.let { added.add(textFrame("TPE1", it, version)) }
@@ -90,8 +91,12 @@ object Id3Editor {
             if (size <= 0 || size > MAX_TAG) return false
             val body = ByteArray(size)
             if (readFully(ins, body, size) != size) return false
-            return parseFrames(body, version)
-                .any { String(it, 0, 4, Charsets.ISO_8859_1) == frameId }
+            return try {
+                parseFrames(body, version)
+                    .any { String(it, 0, 4, Charsets.ISO_8859_1) == frameId }
+            } catch (e: Exception) {
+                false
+            }
         }
     }
 
@@ -103,23 +108,66 @@ object Id3Editor {
         return total
     }
 
+    /**
+     * 解析帧表。要求帧“正好铺满”整个标签体（末尾允许全零 padding）；
+     * 不自洽就抛异常，调用方放弃改写 —— 原文件一个字节都不动。
+     *
+     * 为什么两套长度编码都要试：规范上 v2.4 帧长是 syncsafe、v2.3 是普通 32 位，
+     * 但现实中有大量文件写反了（iTunes 系和不少安卓工具都干过）。
+     * 以前只按规范硬解析，遇到这类文件会算出错误长度、把封面截断再写回，属于静默损坏。
+     */
     private fun parseFrames(body: ByteArray, version: Int): MutableList<ByteArray> {
+        if (version >= 4) {
+            scanFrames(body, sync = true)?.let { return it }
+            scanFrames(body, sync = false)?.let { return it }
+        } else {
+            scanFrames(body, sync = false)?.let { return it }
+            scanFrames(body, sync = true)?.let { return it }
+        }
+        throw IOException("ID3v2.$version 帧结构不自洽（疑似非标准写法），已放弃改写，原文件未改动")
+    }
+
+    /** 按指定长度编码扫描一遍；结构不自洽返回 null */
+    private fun scanFrames(body: ByteArray, sync: Boolean): MutableList<ByteArray>? {
         val out = ArrayList<ByteArray>()
         var p = 0
-        while (p + 10 <= body.size) {
-            if (body[p].toInt() == 0) break
-            val id = String(body, p, 4, Charsets.ISO_8859_1)
-            if (id.any { it.code < 0x20 }) break
-            val size = if (version >= 4) syncsafe(body, p + 4) else {
-                ((body[p + 4].toInt() and 0xff) shl 24) or
-                    ((body[p + 5].toInt() and 0xff) shl 16) or
-                    ((body[p + 6].toInt() and 0xff) shl 8) or
-                    (body[p + 7].toInt() and 0xff)
+        while (p < body.size) {
+            if (body[p].toInt() == 0) {
+                for (q in p until body.size) if (body[q].toInt() != 0) return null
+                return out
             }
-            if (size < 0 || p + 10 + size > body.size) break
+            if (p + 10 > body.size) return null
+            val id = String(body, p, 4, Charsets.ISO_8859_1)
+            if (!id.all { it in 'A'..'Z' || it in '0'..'9' }) return null
+            val size = if (sync) syncsafeStrict(body, p + 4) else plain32(body, p + 4)
+            if (size < 0 || p + 10 + size > body.size) return null
             out.add(body.copyOfRange(p, p + 10 + size))
             p += 10 + size
         }
+        return out
+    }
+
+    /** syncsafe 解码；任一字节带高位就不是合法 syncsafe，返回 -1 */
+    private fun syncsafeStrict(b: ByteArray, off: Int): Int {
+        for (i in 0 until 4) if (b[off + i].toInt() and 0x80 != 0) return -1
+        return syncsafe(b, off)
+    }
+
+    /** 普通 32 位大端；负数（超过 2GB）视为非法，返回 -1 */
+    private fun plain32(b: ByteArray, off: Int): Int {
+        val v = ((b[off].toInt() and 0xff) shl 24) or
+            ((b[off + 1].toInt() and 0xff) shl 16) or
+            ((b[off + 2].toInt() and 0xff) shl 8) or
+            (b[off + 3].toInt() and 0xff)
+        return if (v < 0) -1 else v
+    }
+
+    /** 把帧头长度字段改写成该版本规范要求的编码，保证输出是合规标签 */
+    private fun normalizeFrame(frame: ByteArray, version: Int): ByteArray {
+        if (frame.size < 10) return frame
+        val payload = frame.size - 10
+        val out = frame.copyOf()
+        if (version >= 4) writeSyncsafe(out, 4, payload) else writeInt(out, 4, payload)
         return out
     }
 

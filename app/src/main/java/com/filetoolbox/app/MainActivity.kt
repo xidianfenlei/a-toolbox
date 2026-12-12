@@ -111,6 +111,13 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        // 版本号：一眼确认装的是哪个构建，不用再去设置里翻
+        header.addView(TextView(this).apply {
+            text = appVersion()
+            textSize = 11f
+            setTextColor(Color.GRAY)
+            setPadding(0, dp(8), dp(6), 0)
+        })
         header.addView(MaterialButton(this).apply {
             backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
             text = "✔ 自检"
@@ -337,6 +344,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    /** 标题栏显示的版本号，用来确认装的到底是哪个构建 */
+    private fun appVersion(): String = try {
+        "v" + (packageManager.getPackageInfo(packageName, 0).versionName ?: "")
+    } catch (e: Exception) {
+        ""
+    }
 
     // ---------------- 目录与列表 ----------------
 
@@ -740,6 +754,7 @@ class MainActivity : AppCompatActivity() {
             var fail = 0
             list.forEachIndexed { i, f ->
                 if (cancelFlag.get()) return@forEachIndexed
+                var cmpTemp: Uri? = null
                 try {
                     val dot = f.name.lastIndexOf('.')
                     val stem = if (dot > 0) f.name.substring(0, dot) else f.name
@@ -747,6 +762,7 @@ class MainActivity : AppCompatActivity() {
                     if (replace) {
                         val tempName = FileOps.TEMP_PREFIX + "cmp_" + f.name.take(50)
                         val temp = FileOps.createFile(contentResolver, uri, f.parentDocId, tempName, "image/jpeg")
+                            .also { cmpTemp = it }
                         val out = contentResolver.openOutputStream(temp, "wt") ?: throw IllegalStateException("无法写临时文件")
                         val r = out.use {
                             ImageCompressor.compressTo(contentResolver, f.uri, maxSize, 82, false, it)
@@ -754,8 +770,12 @@ class MainActivity : AppCompatActivity() {
                         before = r.before
                         if (r.after >= before) {
                             FileOps.delete(contentResolver, temp)
+                            cmpTemp = null
                         } else {
-                            FileOps.swapIn(contentResolver, uri, f, temp)
+                            if (!FileOps.swapIn(contentResolver, uri, f, temp)) {
+                                throw IllegalStateException("替换原文件失败")
+                            }
+                            cmpTemp = null
                             saved += before - r.after
                             ok++
                         }
@@ -774,6 +794,7 @@ class MainActivity : AppCompatActivity() {
                         ok++
                     }
                 } catch (t: Throwable) {
+                    cmpTemp?.let { FileOps.delete(contentResolver, it) }
                     fail++
                     ui.post { log("✖ ${f.name}: ${t.message}") }
                 }
@@ -1258,15 +1279,17 @@ class MainActivity : AppCompatActivity() {
             var fail = 0
             list.forEachIndexed { i, f ->
                 if (cancelFlag.get()) return@forEachIndexed
+                var temp: Uri? = null
                 try {
                     val track = trackStart?.let { (it + i).toString().padStart(2, '0') }
                     val tags = Id3Editor.Tags(artist = artist, album = album, track = track)
                     val tempName = FileOps.TEMP_PREFIX + "id3_" + f.name.take(40)
-                    val temp = FileOps.createFile(
+                    val tmp = FileOps.createFile(
                         contentResolver, uri, f.parentDocId, tempName,
                         if (f.mime.isBlank()) "audio/mpeg" else f.mime
                     )
-                    val out = contentResolver.openOutputStream(temp, "wt")
+                    temp = tmp
+                    val out = contentResolver.openOutputStream(tmp, "wt")
                         ?: throw IllegalStateException("无法写临时文件")
                     out.use { Id3Editor.writeWithTags(contentResolver, f.uri, tags, it) }
 
@@ -1275,15 +1298,17 @@ class MainActivity : AppCompatActivity() {
                         artist != null -> "TPE1"
                         else -> "TRCK"
                     }
-                    if (!Id3Editor.hasFrame(contentResolver, temp, checkId)) {
+                    if (!Id3Editor.hasFrame(contentResolver, tmp, checkId)) {
                         throw IllegalStateException("校验失败：缺少 $checkId")
                     }
-                    if (!FileOps.swapIn(contentResolver, uri, f, temp)) {
+                    if (!FileOps.swapIn(contentResolver, uri, f, tmp)) {
                         throw IllegalStateException("替换原文件失败")
                     }
+                    temp = null      // 已交给 swapIn 改名成正式文件，绝不能再删
                     ok++
                     ui.post { log("✔ ${f.name}") }
                 } catch (t: Throwable) {
+                    temp?.let { FileOps.delete(contentResolver, it) }   // 拒收/失败时把临时文件清掉
                     fail++
                     ui.post { log("✖ ${f.name}: ${t.message}") }
                 }

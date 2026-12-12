@@ -172,6 +172,13 @@ object Rules {
                     log("📁 ${rule.name} → $pathKey")
                     id
                 }
+                // 已经在目标目录里就跳过。否则重复运行会把文件改成「名字 (1).ext」，每跑一次多一层，
+                // 而且同目录“改名式移动”会走复制+删除回退，风险白担。
+                if (parentId == f.parentDocId) {
+                    stats.skipped++
+                    log("⏭ 已在目标位置：${f.name}")
+                    return@forEachIndexed
+                }
                 val taken = namesCache.getOrPut(pathKey) { mutableSetOf() }
                 val target = FileOps.uniqueName(f.name, taken)
                 FileOps.move(cr, treeUri, f, parentId, target)
