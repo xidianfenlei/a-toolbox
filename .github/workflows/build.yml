@@ -64,6 +64,23 @@ jobs:
             exit 1
           fi
           echo "密钥库密码校验通过；alias=$KEY_ALIAS"
+
+          if ! keytool -list -keystore "$RUNNER_TEMP/sign/release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::KEY_ALIAS 不对：密钥库里没有这个别名"
+            echo "  你粘贴的 alias 长度=${#KEY_ALIAS}（正确应是 11，值为 filetoolbox）"
+            case "$KEY_ALIAS" in
+              *"="*) echo "  检测到 '='：把「KEY_ALIAS=」整行粘进去了";;
+            esac
+            case "$KEY_ALIAS" in
+              *[[:space:]]*) echo "  检测到空格或换行";;
+            esac
+            exit 1
+          fi
+          echo "别名校验通过：$KEY_ALIAS"
+
+          if [ "${#KEY_PASSWORD}" -ne 20 ]; then
+            echo "::warning::KEY_PASSWORD 长度=${#KEY_PASSWORD}（应与 KEYSTORE_PASSWORD 相同，20 位；只粘等号后面那段）"
+          fi
           {
             echo "KEYSTORE_PATH=$RUNNER_TEMP/sign/release.jks"
             echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
