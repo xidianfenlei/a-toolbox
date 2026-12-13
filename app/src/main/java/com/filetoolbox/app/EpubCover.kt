@@ -13,8 +13,13 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
- * EPUB 换封面：解包 → 定位封面条目 → 替换图片（必要时同步改 opf 的 href/media-type）→ 重打包。
+ * EPUB 换封面：解包 → 定位封面条目（没有声明就新建一条）→ 替换图片 → 重打包。
  * 重打包时 mimetype 必须是第一个条目且不压缩，否则阅读器会认为文件损坏。
+ *
+ * 封面声明的两种写法都支持：
+ *   - EPUB3：manifest 里 <item ... properties="cover-image"/>
+ *   - EPUB2：metadata 里 <meta name="cover" content="封面 item 的 id"/>
+ * 两者都没有时（Calibre 转出来的书很常见），自动新增封面条目并补上声明。
  */
 object EpubCover {
 
@@ -54,56 +59,45 @@ object EpubCover {
 
         val opfItem = items.firstOrNull { it.name == opfPath } ?: throw IOException("找不到 $opfPath")
         var opf = opfItem.data.toString(Charsets.UTF_8)
+        val opfDir = opfPath.substringBeforeLast('/', "")
 
         val tagRegex = Regex("<item\\b[^>]*>")
         fun attr(tag: String, name: String): String? =
             Regex("\\b$name\\s*=\\s*\"([^\"]*)\"").find(tag)?.groupValues?.get(1)
 
-        val coverTag = tagRegex.findAll(opf)
-            .map { it.value }
-            .firstOrNull { (attr(it, "properties") ?: "").split(Regex("\\s+")).contains("cover-image") }
-            ?: run {
-                val metaId = Regex("<meta[^>]*name\\s*=\\s*\"cover\"[^>]*content\\s*=\\s*\"([^\"]+)\"")
-                    .find(opf)?.groupValues?.get(1)
-                if (metaId == null) null
-                else tagRegex.findAll(opf).map { it.value }.firstOrNull { attr(it, "id") == metaId }
-            }
-            ?: throw IOException("这个 EPUB 没有声明封面图，暂不支持")
+        val coverTag = findCoverTag(opf, tagRegex, ::attr)
 
-        val oldHref = attr(coverTag, "href") ?: throw IOException("封面条目缺少 href")
-        val opfDir = opfPath.substringBeforeLast('/', "")
+        val oldName: String?
+        val newName: String
 
-        fun resolve(href: String): String {
-            val raw = if (opfDir.isEmpty()) href else "$opfDir/$href"
-            val stack = ArrayList<String>()
-            for (part in raw.split('/')) {
-                when (part) {
-                    "", "." -> Unit
-                    ".." -> if (stack.isNotEmpty()) stack.removeAt(stack.size - 1)
-                    else -> stack.add(part)
+        if (coverTag != null) {
+            // 已有封面声明：就地替换（必要时把 png/gif 改成 jpg 并同步 media-type）
+            val oldHref = attr(coverTag, "href") ?: throw IOException("封面条目缺少 href")
+            val lowerHref = oldHref.lowercase()
+            val sameFormat = lowerHref.endsWith(".jpg") || lowerHref.endsWith(".jpeg")
+            val stem = oldHref.substringBeforeLast('.', oldHref)
+            val newHref = if (sameFormat) oldHref else "$stem.jpg"
+
+            if (!sameFormat) {
+                var newTag = coverTag.replace(Regex("(href\\s*=\\s*\")[^\"]*(\")"), "$" + "1" + newHref + "$" + "2")
+                if (attr(coverTag, "media-type") != null) {
+                    newTag = newTag.replace(
+                        Regex("(media-type\\s*=\\s*\")[^\"]*(\")"),
+                        "$" + "1image/jpeg$" + "2"
+                    )
                 }
+                opf = opf.replace(coverTag, newTag)
             }
-            return stack.joinToString("/")
+            oldName = resolve(opfDir, oldHref)
+            newName = resolve(opfDir, newHref)
+        } else {
+            // 没有任何封面声明（读不到该用哪张图、也没地方挂）
+            // → 在容器里挑一个不撞名的路径，往 opf 里补一条条目 + 一条声明
+            newName = pickFreeName(items, opfDir)
+            val newHref = if (opfDir.isEmpty()) newName else newName.removePrefix("$opfDir/")
+            opf = declareNewCover(opf, newHref)
+            oldName = null
         }
-
-        val lowerHref = oldHref.lowercase()
-        val sameFormat = lowerHref.endsWith(".jpg") || lowerHref.endsWith(".jpeg")
-        val stem = oldHref.substringBeforeLast('.', oldHref)
-        val newHref = if (sameFormat) oldHref else "$stem.jpg"
-
-        if (!sameFormat) {
-            var newTag = coverTag.replace(Regex("(href\\s*=\\s*\")[^\"]*(\")"), "$" + "1" + newHref + "$" + "2")
-            if (attr(coverTag, "media-type") != null) {
-                newTag = newTag.replace(
-                    Regex("(media-type\\s*=\\s*\")[^\"]*(\")"),
-                    "$" + "1image/jpeg$" + "2"
-                )
-            }
-            opf = opf.replace(coverTag, newTag)
-        }
-
-        val oldName = resolve(oldHref)
-        val newName = resolve(newHref)
 
         val finalItems = ArrayList<Item>()
         for (it in items) {
@@ -159,7 +153,80 @@ object EpubCover {
         }
     }
 
-    private fun readEntry(ins: ZipInputStream, cap: Long): ByteArray {
+    // ---------------- 内部 ----------------
+
+    /** 找已声明的封面 item：先看 EPUB3 的 properties="cover-image"，再看 EPUB2 的 meta name="cover" */
+    private fun findCoverTag(
+        opf: String,
+        tagRegex: Regex,
+        attr: (String, String) -> String?
+    ): String? {
+        tagRegex.findAll(opf)
+            .map { it.value }
+            .firstOrNull { (attr(it, "properties") ?: "").split(Regex("\\s+")).contains("cover-image") }
+            ?.let { return it }
+
+        val metaId = Regex("<meta[^>]*name\\s*=\\s*\"cover\"[^>]*content\\s*=\\s*\"([^\"]+)\"")
+            .find(opf)?.groupValues?.get(1) ?: return null
+        return tagRegex.findAll(opf).map { it.value }.firstOrNull { attr(it, "id") == metaId }
+    }
+
+    /** 在容器里挑一个不会撞名的封面路径（优先复用已有的 images 目录） */
+    private fun pickFreeName(items: List<Item>, opfDir: String): String {
+        val prefix = if (opfDir.isEmpty()) "" else "$opfDir/"
+        val dir = if (items.any { it.name.startsWith("${prefix}images/") }) "${prefix}images/" else prefix
+        var candidate = dir + "cover.jpg"
+        var i = 2
+        while (items.any { it.name.equals(candidate, ignoreCase = true) }) {
+            candidate = dir + "cover-$i.jpg"
+            i++
+        }
+        return candidate
+    }
+
+    /** 往 opf 里补一条封面条目和声明；href 相对 opf 所在目录 */
+    private fun declareNewCover(opf: String, href: String): String {
+        if (!opf.contains("</manifest>")) throw IOException("OPF 缺少 manifest 段，无法声明封面")
+
+        var id = "cover-image"
+        var n = 2
+        while (Regex("<item\\b[^>]*\\bid\\s*=\\s*\"${Regex.escape(id)}\"").containsMatchIn(opf)) {
+            id = "cover-image-$n"
+            n++
+        }
+        val isEpub3 = Regex("<package\\b[^>]*\\bversion\\s*=\\s*\"3").containsMatchIn(opf)
+        val props = if (isEpub3) " properties=\"cover-image\"" else ""
+
+        var out = opf.replace(
+            "</manifest>",
+            "    <item id=\"$id\" href=\"$href\" media-type=\"image/jpeg\"$props/>\n  </manifest>"
+        )
+        out = if (out.contains("</metadata>")) {
+            out.replace("</metadata>", "    <meta name=\"cover\" content=\"$id\"/>\n  </metadata>")
+        } else {
+            out.replace(
+                "<manifest",
+                "<metadata><meta name=\"cover\" content=\"$id\"/></metadata>\n  <manifest"
+            )
+        }
+        return out
+    }
+
+    /** 把 opf 里的相对 href 解析成压缩包内的完整路径 */
+    private fun resolve(opfDir: String, href: String): String {
+        val raw = if (opfDir.isEmpty()) href else "$opfDir/$href"
+        val stack = ArrayList<String>()
+        for (part in raw.split('/')) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> if (stack.isNotEmpty()) stack.removeAt(stack.size - 1)
+                else -> stack.add(part)
+            }
+        }
+        return stack.joinToString("/")
+    }
+
+    private fun readEntry(ins: InputStream, cap: Long): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         val buf = ByteArray(64 * 1024)
         var total = 0L
