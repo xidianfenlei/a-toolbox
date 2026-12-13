@@ -38,13 +38,30 @@ jobs:
 
       - name: Prepare signing key
         env:
+          SIGNING_B64: ${{ secrets.SIGNING_B64 }}
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          mkdir -p "$RUNNER_TEMP/sign"
+
+          # 方案一（推荐）：只配一个 SIGNING_B64 = base64({"ks":..,"pass":..,"alias":..})
+          if [ -n "$SIGNING_B64" ]; then
+            printf '%s' "$SIGNING_B64" | base64 -d > "$RUNNER_TEMP/sign/signing.json"
+            python3 -c "import json,base64,os;d='$RUNNER_TEMP/sign';j=json.load(open(d+'/signing.json'));open(d+'/release.jks','wb').write(base64.b64decode(j['ks']));open(os.environ['GITHUB_ENV'],'a').write('KEYSTORE_PATH='+d+'/release.jks\nKEYSTORE_PASSWORD='+j['pass']+'\nKEY_ALIAS='+j['alias']+'\nKEY_PASSWORD='+j['pass']+'\n');print('SIGNING_B64 密码长度=%d alias=%s'%(len(j['pass']),j['alias']))"
+            KP=$(python3 -c "import json;print(json.load(open('$RUNNER_TEMP/sign/signing.json'))['pass'])")
+            if ! keytool -list -keystore "$RUNNER_TEMP/sign/release.jks" -storepass "$KP" >/dev/null 2>&1; then
+              echo "::error::SIGNING_B64 解出来的密码打不开密钥库（多半是被截断/漏字符）"
+              exit 1
+            fi
+            echo "SIGNING_B64 校验通过，已启用正式签名"
+            exit 0
+          fi
+
+          # 方案二：四个分开的 Secret
           if [ -z "$KEYSTORE_B64" ]; then
-            echo "::warning::未配置 KEYSTORE_B64，本次退回 debug 签名（签名不稳定，仅应急）"
+            echo "::warning::未配置签名密钥，本次退回 debug 签名（签名不稳定，仅应急）"
             exit 0
           fi
           mkdir -p "$RUNNER_TEMP/sign"
