@@ -89,6 +89,7 @@ class MainActivity : AppCompatActivity() {
             val rootId = DocumentsContract.getTreeDocumentId(Uri.parse(saved))
             dirStack.add(rootId to "根目录")
             loadDir()
+            syncRules()
         }
     }
 
@@ -352,6 +353,36 @@ class MainActivity : AppCompatActivity() {
         ""
     }
 
+    /** 规则落盘到选定目录，重装 / 换签名后不丢 */
+    private fun writeRulesToFolder() {
+        val uri = treeUri ?: return
+        val list = Rules.load(this)
+        io.execute { Rules.writeToFolder(contentResolver, uri, list) }
+    }
+
+    /**
+     * 启动或选目录时同步规则：
+     *   SharedPreferences 空（重装 / 换签名清数据）→ 用文件夹里的 rules.tsv 恢复；
+     *   否则把当前规则写回文件夹，保证文件一直是最新的。
+     */
+    private fun syncRules() {
+        val uri = treeUri ?: return
+        val ctx = this
+        io.execute {
+            try {
+                val saved = Rules.readFromFolder(contentResolver, uri)
+                if (!Rules.hasStored(ctx) && saved != null && saved.isNotEmpty()) {
+                    Rules.save(ctx, saved)
+                    ui.post { log("☁ 已从 rules.tsv 恢复 ${saved.size} 条分类规则") }
+                } else {
+                    Rules.writeToFolder(contentResolver, uri, Rules.load(ctx))
+                }
+            } catch (t: Throwable) {
+                ui.post { log("⚠️ 规则同步失败：${t.message}") }
+            }
+        }
+    }
+
     // ---------------- 目录与列表 ----------------
 
     private fun currentDirId(): String? = dirStack.lastOrNull()?.first
@@ -470,6 +501,7 @@ class MainActivity : AppCompatActivity() {
             dirStack.clear()
             dirStack.add(DocumentsContract.getTreeDocumentId(uri) to "根目录")
             loadDir()
+            syncRules()
             return
         }
         if (requestCode == REQ_COVER && resultCode == RESULT_OK) {
@@ -971,7 +1003,9 @@ class MainActivity : AppCompatActivity() {
             val cover = CoverArt.prepare(contentResolver, imageUri, 512)
             ui.post { log("封面已压缩为 JPEG ${fmt(cover.size.toLong())}") }
             val msg = CoverChanger.replace(contentResolver, tree, target, cover)
-            ui.post { log("🎉 ${target.name}：$msg") }
+            // 换完主动刷媒体库，否则相册/音乐库还是旧封面（Android 9 走 scanFile 回退）
+            val scanned = MediaRefresh.rescanChild(this@MainActivity, target.parentDocId, target.name)
+            ui.post { log("🎉 ${target.name}：$msg" + if (scanned) "（已刷新媒体库）" else "") }
         }
     }
 
@@ -1149,6 +1183,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 if (index in rules.indices) rules[index] = rule else rules.add(rule)
                 Rules.save(this, rules)
+                writeRulesToFolder()
                 toast("已保存，共 ${rules.size} 条规则")
             }
             .show()

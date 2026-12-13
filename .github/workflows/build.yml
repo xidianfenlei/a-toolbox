@@ -36,23 +36,35 @@ jobs:
           gradle-version: '8.7'
           add-job-summary: 'never'
 
-      - name: Prepare keystore dir
-        run: mkdir -p ~/.android
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::warning::未配置 KEYSTORE_B64，本次退回 debug 签名（签名不稳定，仅应急）"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/sign"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sign/release.jks"
+          {
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/sign/release.jks"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "已启用正式签名"
 
-      - name: Restore signing keystore
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: android-debug-keystore-v1
-
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --no-daemon --build-cache
+      - name: Build release APK
+        run: gradle :app:assembleRelease --no-daemon --build-cache
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FileToolbox-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: FileToolbox-apk
+          path: app/build/outputs/apk/release/app-release.apk
           compression-level: 0
           retention-days: 7
 
@@ -61,4 +73,4 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: 自动构建 #${{ github.run_number }}
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: app/build/outputs/apk/release/app-release.apk

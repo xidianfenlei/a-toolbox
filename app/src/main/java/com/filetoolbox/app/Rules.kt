@@ -3,6 +3,7 @@ package com.filetoolbox.app
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -35,6 +36,27 @@ object Rules {
     fun load(context: Context): MutableList<Rule> {
         val raw = context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString(KEY, "") ?: ""
         if (raw.isBlank()) return defaultRules().toMutableList()
+        val out = parse(raw)
+        return if (out.isEmpty()) defaultRules().toMutableList() else out.toMutableList()
+    }
+
+    fun save(context: Context, list: List<Rule>) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString(KEY, toTsv(list)).apply()
+    }
+
+    /** SharedPreferences 里到底存没存过规则（空 = 首次运行，或换签名重装后） */
+    fun hasStored(context: Context): Boolean =
+        (context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString(KEY, "") ?: "").isNotBlank()
+
+    private fun toTsv(list: List<Rule>): String = list.joinToString("\n") { r ->
+        listOf(
+            r.id.toString(), escape(r.name), r.kind, escape(r.pattern), escape(r.target),
+            if (r.enabled) "1" else "0"
+        ).joinToString("\t")
+    }
+
+    private fun parse(raw: String): List<Rule> {
         val out = ArrayList<Rule>()
         for (line in raw.split('\n')) {
             if (line.isBlank()) continue
@@ -51,17 +73,43 @@ object Rules {
                 )
             )
         }
-        return if (out.isEmpty()) defaultRules().toMutableList() else out
+        return out
     }
 
-    fun save(context: Context, list: List<Rule>) {
-        val text = list.joinToString("\n") { r ->
-            listOf(
-                r.id.toString(), escape(r.name), r.kind, escape(r.pattern), escape(r.target),
-                if (r.enabled) "1" else "0"
-            ).joinToString("\t")
+    // ---------------- 落盘：<选定目录>/._filetoolbox/rules.tsv ----------------
+    // 换签名重装 / 清应用数据会清空 SharedPreferences，但文件夹里的这份不会丢。
+
+    private const val FILE = "rules.tsv"
+
+    /** 从选定目录的 rules.tsv 读规则；文件不存在或读失败返回 null */
+    fun readFromFolder(cr: ContentResolver, treeUri: Uri): List<Rule>? {
+        return try {
+            val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+            val dir = FileOps.findChild(cr, treeUri, rootId, Journal.DIR) ?: return null
+            if (!dir.isDir) return null
+            val f = FileOps.children(cr, treeUri, dir.documentId)
+                .firstOrNull { !it.isDir && it.name.lowercase().startsWith(FILE) } ?: return null
+            val list = parse(FileOps.readText(cr, f.uri))
+            if (list.isEmpty()) null else list
+        } catch (t: Throwable) {
+            null
         }
-        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putString(KEY, text).apply()
+    }
+
+    /** 把规则写进选定目录（复用已有文件，避免被系统补成 rules.tsv.txt 后越堆越多） */
+    fun writeToFolder(cr: ContentResolver, treeUri: Uri, list: List<Rule>): Boolean {
+        return try {
+            val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+            val dir = FileOps.ensureDir(cr, treeUri, rootId, Journal.DIR)
+            val existing = FileOps.children(cr, treeUri, dir.documentId)
+                .firstOrNull { !it.isDir && it.name.lowercase().startsWith(FILE) }
+            val uri = existing?.uri
+                ?: FileOps.createFile(cr, treeUri, dir.documentId, FILE, "application/octet-stream")
+            cr.openOutputStream(uri, "wt")?.use { it.write(toTsv(list).toByteArray(Charsets.UTF_8)) }
+            true
+        } catch (t: Throwable) {
+            false
+        }
     }
 
     fun defaultRules(): List<Rule> = listOf(
