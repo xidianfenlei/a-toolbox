@@ -49,6 +49,21 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/sign"
           printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sign/release.jks"
+          echo "密钥库已解码：$(wc -c < "$RUNNER_TEMP/sign/release.jks") 字节"
+
+          if ! keytool -list -keystore "$RUNNER_TEMP/sign/release.jks" -storepass "$KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+            echo "::error::KEYSTORE_PASSWORD 与密钥库不匹配（不用等构建，这一步就拦下）"
+            echo "  你粘贴的密码长度=${#KEYSTORE_PASSWORD}（正确应是 20 位，只含字母和数字）"
+            case "$KEYSTORE_PASSWORD" in
+              *"="*) echo "  检测到 '='：很可能把「KEYSTORE_PASSWORD=」整行都粘进去了，只该粘等号后面那段";;
+            esac
+            case "$KEYSTORE_PASSWORD" in
+              *[[:space:]]*) echo "  检测到空格或换行：删掉首尾空白";;
+            esac
+            echo "  正确内容见 Download/签名密钥/3-只有密码.txt（整行复制）"
+            exit 1
+          fi
+          echo "密钥库密码校验通过；alias=$KEY_ALIAS"
           {
             echo "KEYSTORE_PATH=$RUNNER_TEMP/sign/release.jks"
             echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
