@@ -23,6 +23,8 @@ class DocEntry(
 
 object FileOps {
 
+    enum class SwapResult { SUCCESS, BACKUP_REMAINS, FAILED_RESTORED, FAILED_BEFORE_SWAP }
+
     /** 复制过程中的临时文件名前缀（点开头，会被当作隐藏文件跳过） */
     const val TEMP_PREFIX = ".fbtmp_"
 
@@ -55,6 +57,8 @@ object FileOps {
         val out = ArrayList<DocEntry>()
         val cursor = try {
             cr.query(childUri, PROJECTION, null, null, null)
+        } catch (e: SecurityException) {
+            throw e
         } catch (e: Exception) {
             if (strict) throw IOException("无法读取目录", e) else null
         } ?: if (strict) throw IOException("无法读取目录") else return out
@@ -206,6 +210,7 @@ object FileOps {
         val tempUri = createFile(cr, treeUri, destParentDocId, tempName, mime)
         try {
             val input = cr.openInputStream(src.uri) ?: throw IOException("无法读取 ${src.name}")
+            var copied = 0L
             input.use { ins ->
                 val out = cr.openOutputStream(tempUri, "wt") ?: throw IOException("无法写入 $tempName")
                 out.use { os ->
@@ -213,12 +218,19 @@ object FileOps {
                         val n = ins.read(buffer)
                         if (n <= 0) break
                         os.write(buffer, 0, n)
+                        copied += n
                     }
                     os.flush()
                 }
             }
-            renameRaw(cr, tempUri, destName) ?: throw IOException("临时文件改名失败: $destName")
-            return findChild(cr, treeUri, destParentDocId, destName)?.uri ?: tempUri
+            if (src.size >= 0 && copied != src.size) {
+                throw IOException("复制字节数不符：预期 ${src.size}，实际 $copied")
+            }
+            val storedSize = byteSize(tempUri, cr)
+            if (storedSize >= 0 && storedSize != copied) {
+                throw IOException("目标文件大小不符：写入 $copied 字节，实际 $storedSize 字节")
+            }
+            return renameRaw(cr, tempUri, destName) ?: throw IOException("临时文件改名失败: $destName")
         } catch (t: Throwable) {
             delete(cr, tempUri)
             throw IOException("复制 ${src.name} 失败: ${t.message}")
@@ -342,18 +354,17 @@ object FileOps {
     /**
      * 用 tempUri 的内容替换 target（同目录、同名）：
      * 原件 → 隐藏备份名；临时文件 → 原名；删除备份。
-     * 任一步失败都会尝试回滚，避免出现“原件没了、新文件也没到位”。
+     * 替换失败会尝试恢复原件；如果备份删除失败，会返回 BACKUP_REMAINS 提示调用方。
      */
-    fun swapIn(cr: ContentResolver, treeUri: Uri, target: DocEntry, tempUri: Uri): Boolean {
+    fun swapIn(cr: ContentResolver, treeUri: Uri, target: DocEntry, tempUri: Uri): SwapResult {
         val backupName = TEMP_PREFIX + "old_" + target.name.take(50)
-        val backup = renameRaw(cr, target.uri, backupName) ?: return false
+        val backup = renameRaw(cr, target.uri, backupName) ?: return SwapResult.FAILED_BEFORE_SWAP
         val swapped = renameRaw(cr, tempUri, target.name)
         if (swapped == null) {
-            renameRaw(cr, backup, target.name)
-            return false
+            if (renameRaw(cr, backup, target.name) != null) return SwapResult.FAILED_RESTORED
+            throw IOException("替换失败；原文件保存在隐藏备份 $backupName，请勿删除该备份")
         }
-        delete(cr, backup)
-        return true
+        return if (delete(cr, backup)) SwapResult.SUCCESS else SwapResult.BACKUP_REMAINS
     }
 
     fun byteSize(uri: Uri, cr: ContentResolver): Long = try {

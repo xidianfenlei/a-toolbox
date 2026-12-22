@@ -38,10 +38,16 @@ object CoverChanger {
             }
             if (!ok) throw IOException("生成结果校验失败，原文件未改动")
 
-            if (!FileOps.swapIn(cr, treeUri, target, tempUri)) {
-                throw IOException("替换原文件失败，原文件已还原")
+            when (FileOps.swapIn(cr, treeUri, target, tempUri)) {
+                FileOps.SwapResult.SUCCESS -> Unit
+                FileOps.SwapResult.BACKUP_REMAINS ->
+                    return "已换封面；原文件备份仍保留为隐藏文件，请确认后再清理"
+                FileOps.SwapResult.FAILED_RESTORED ->
+                    throw IOException("替换失败，原文件已还原")
+                FileOps.SwapResult.FAILED_BEFORE_SWAP ->
+                    throw IOException("无法暂存原文件，未执行替换")
             }
-            return "已换封面（${FileOps.byteSize(tempUri, cr)} 字节），原件已用新文件替换"
+            return "已换封面（${FileOps.byteSize(target.uri, cr)} 字节）"
         } catch (t: Throwable) {
             FileOps.delete(cr, tempUri)
             throw t

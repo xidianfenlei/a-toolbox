@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.graphics.Typeface
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -45,6 +46,7 @@ class MainActivity : AppCompatActivity() {
         private const val REQ_COVER = 1002
         private const val PREF = "filetoolbox"
         private const val KEY_TREE = "tree_uri"
+        private const val KEY_TREES = "tree_uris"
     }
 
     private val io = Executors.newSingleThreadExecutor()
@@ -54,6 +56,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: SharedPreferences
     private var treeUri: Uri? = null
+    private val savedTrees = LinkedHashSet<String>()
     private val dirStack = ArrayList<Pair<String, String>>()
     private var entries: List<DocEntry> = emptyList()
     private val selection = LinkedHashSet<String>()
@@ -80,15 +83,27 @@ class MainActivity : AppCompatActivity() {
         prefs = getSharedPreferences(PREF, MODE_PRIVATE)
         setContentView(buildUi())
 
-        val saved = prefs.getString(KEY_TREE, null)
+        savedTrees.addAll(prefs.getStringSet(KEY_TREES, mutableSetOf()).orEmpty())
+        prefs.getString(KEY_TREE, null)?.let { savedTrees.add(it) }
+        val persisted = contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission && it.isWritePermission }
+            .map { it.uri.toString() }
+            .toSet()
+        savedTrees.retainAll(persisted)
+        val selected = prefs.getString(KEY_TREE, null)?.takeIf { it in savedTrees }
+            ?: savedTrees.firstOrNull()
+        prefs.edit()
+            .putStringSet(KEY_TREES, savedTrees.toSet())
+            .putString(KEY_TREE, selected)
+            .apply()
         if (!prefs.getBoolean("welcome_shown", false)) showWelcome()
-        if (saved == null) {
+        if (selected == null) {
             log("请先点「选择」授权一个目录")
             tvPath.text = "未选择目录"
         } else {
-            treeUri = Uri.parse(saved)
-            val rootId = DocumentsContract.getTreeDocumentId(Uri.parse(saved))
-            dirStack.add(rootId to "根目录")
+            treeUri = Uri.parse(selected)
+            val rootId = DocumentsContract.getTreeDocumentId(treeUri!!)
+            dirStack.add(rootId to rootLabel(rootId))
             loadDir()
             syncRules()
         }
@@ -166,9 +181,9 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { goUp() }
         })
         pathRow.addView(MaterialButton(this).apply {
-            text = "选择"
+            text = "位置"
             isAllCaps = false
-            setOnClickListener { pickFolder() }
+            setOnClickListener { showLocations() }
         })
         pathCard.addView(pathRow)
         root.addView(pathCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).also { it.topMargin = dp(8) })
@@ -395,9 +410,42 @@ class MainActivity : AppCompatActivity() {
         if (!busy.compareAndSet(false, true)) return
         io.execute {
             val list = try {
-                FileOps.children(contentResolver, uri, id)
+                val children = FileOps.childrenStrict(contentResolver, uri, id)
+                val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+                val remaining = ArrayList<DocEntry>()
+                for (entry in children) {
+                    val staleTemp = entry.name.startsWith(FileOps.TEMP_PREFIX) &&
+                        !entry.name.startsWith("${FileOps.TEMP_PREFIX}old_") &&
+                        entry.lastModified > 0 && entry.lastModified < cutoff
+                    if (!staleTemp) {
+                        remaining.add(entry)
+                        continue
+                    }
+                    try {
+                        val deleted = if (entry.isDir) {
+                            ZipOps.deleteTree(contentResolver, uri, entry.documentId)
+                            true
+                        } else {
+                            FileOps.delete(contentResolver, entry.uri)
+                        }
+                        if (!deleted) remaining.add(entry)
+                        else ui.post { log("🧹 已清理过期临时文件：${entry.name}") }
+                    } catch (t: Throwable) {
+                        remaining.add(entry)
+                        ui.post { log("⚠️ 临时文件清理失败 ${entry.name}：${t.message}") }
+                    }
+                }
+                remaining
             } catch (t: Throwable) {
-                ui.post { toast("读取目录失败: ${t.message}") }
+                ui.post {
+                    val message = if (t is SecurityException) {
+                        "目录授权已失效，请在「位置」中重新授权"
+                    } else {
+                        "读取目录失败: ${t.message}"
+                    }
+                    toast(message)
+                    log("⚠️ $message")
+                }
                 emptyList()
             }
             ui.post {
@@ -486,24 +534,110 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showLocations() {
+        val options = arrayListOf("＋ 添加授权目录")
+        val locationUris = savedTrees.toList()
+        locationUris.forEachIndexed { index, value ->
+            val id = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(value)) }.getOrNull()
+            val marker = if (value == treeUri?.toString()) "✓ " else ""
+            options.add("$marker${id?.let { rootLabel(it) } ?: "授权目录 ${index + 1}"}")
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("已授权位置")
+            .setItems(options.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    pickFolder()
+                } else {
+                    activateTree(Uri.parse(locationUris[which - 1]))
+                }
+            }
+            .setNeutralButton("移除当前位置", null)
+            .setNegativeButton("关闭", null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            val current = treeUri?.toString()
+            if (current == null || current !in savedTrees) {
+                toast("当前没有可移除的位置")
+                return@setOnClickListener
+            }
+            MaterialAlertDialogBuilder(this)
+                .setMessage("从应用中移除此位置授权？不会删除该目录或其中的文件。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("移除") { _, _ ->
+                    try {
+                        contentResolver.releasePersistableUriPermission(
+                            Uri.parse(current),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        )
+                    } catch (_: SecurityException) {
+                        // The grant may already have been revoked by Android.
+                    }
+                    savedTrees.remove(current)
+                    treeUri = null
+                    persistTrees()
+                    dialog.dismiss()
+                    toast("已移除位置授权，文件未删除")
+                    val next = savedTrees.firstOrNull()
+                    if (next != null) {
+                        activateTree(Uri.parse(next))
+                    } else {
+                        dirStack.clear()
+                        entries = emptyList()
+                        render()
+                        tvPath.text = "未选择目录"
+                    }
+                }
+                .show()
+        }
+    }
+
+    private fun persistTrees() {
+        prefs.edit()
+            .putStringSet(KEY_TREES, savedTrees.toSet())
+            .putString(KEY_TREE, treeUri?.toString())
+            .apply()
+    }
+
+    private fun activateTree(uri: Uri) {
+        treeUri = uri
+        val rootId = DocumentsContract.getTreeDocumentId(uri)
+        dirStack.clear()
+        dirStack.add(rootId to rootLabel(rootId))
+        selection.clear()
+        keyword = ""
+        etSearch.setText("")
+        persistTrees()
+        loadDir()
+        syncRules()
+    }
+
+    private fun rootLabel(documentId: String): String =
+        documentId.substringAfter(':', documentId).substringAfterLast('/').ifBlank { "根目录" }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_PICK && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             try {
+                val grantFlags = (data.flags and
+                    (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
+                if ((grantFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0 ||
+                    (grantFlags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == 0
+                ) {
+                    throw SecurityException("系统未授予完整读写权限")
+                }
                 contentResolver.takePersistableUriPermission(
                     uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    grantFlags
                 )
             } catch (e: SecurityException) {
-                log("⚠️ 持久授权失败，重启后需重新选择")
+                toast("目录未授权读写：${e.message}")
+                log("⚠️ 授权失败：${e.message}")
+                return
             }
-            treeUri = uri
-            prefs.edit().putString(KEY_TREE, uri.toString()).apply()
-            dirStack.clear()
-            dirStack.add(DocumentsContract.getTreeDocumentId(uri) to "根目录")
-            loadDir()
-            syncRules()
+            savedTrees.add(uri.toString())
+            activateTree(uri)
             return
         }
         if (requestCode == REQ_COVER && resultCode == RESULT_OK) {
@@ -686,7 +820,17 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("关闭", null)
             .setPositiveButton("删除选中") { _, _ ->
                 val targets = checks.filter { it.first.isChecked }.map { it.second }
-                if (targets.isEmpty()) toast("未选中任何文件") else deleteFiles(targets)
+                if (targets.isEmpty()) {
+                    toast("未选中任何文件")
+                } else {
+                    val totalBytes = targets.sumOf { maxOf(0L, it.size) }
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle("确认永久删除")
+                        .setMessage("即将删除 ${targets.size} 个文件，约 ${fmt(totalBytes)}。此操作不能撤销，确定继续吗？")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("永久删除") { _, _ -> deleteFiles(targets) }
+                        .show()
+                }
             }
             .show()
     }
@@ -696,6 +840,7 @@ class MainActivity : AppCompatActivity() {
             toast("已有任务在运行")
             return
         }
+        cancelFlag.set(false)
         setRunning(true)
         log("▶ 删除 ${targets.size} 个文件")
         io.execute {
@@ -802,31 +947,56 @@ class MainActivity : AppCompatActivity() {
                         val r = out.use {
                             ImageCompressor.compressTo(contentResolver, f.uri, maxSize, 82, false, it)
                         }
+                        verifyImage(temp)
                         before = r.before
                         if (r.after >= before) {
                             FileOps.delete(contentResolver, temp)
                             cmpTemp = null
                         } else {
-                            if (!FileOps.swapIn(contentResolver, uri, f, temp)) {
-                                throw IllegalStateException("替换原文件失败")
+                            val swap = FileOps.swapIn(contentResolver, uri, f, temp)
+                            if (swap == FileOps.SwapResult.FAILED_BEFORE_SWAP ||
+                                swap == FileOps.SwapResult.FAILED_RESTORED
+                            ) {
+                                throw IllegalStateException(
+                                    if (swap == FileOps.SwapResult.FAILED_RESTORED) "替换失败，原图已还原"
+                                    else "无法暂存原图，未执行替换"
+                                )
                             }
                             cmpTemp = null
                             saved += before - r.after
                             ok++
+                            if (swap == FileOps.SwapResult.BACKUP_REMAINS) {
+                                ui.post { log("⚠️ ${f.name} 已替换；原图隐藏备份未能删除") }
+                            }
                         }
                     } else {
                         val name = FileOps.uniqueName(
                             "${stem}_compressed.jpg",
                             entries.map { it.name.lowercase() }.toSet()
                         )
-                        val dest = FileOps.createFile(contentResolver, uri, f.parentDocId, name, "image/jpeg")
-                        val out = contentResolver.openOutputStream(dest, "wt") ?: throw IllegalStateException("无法写文件")
-                        val r = out.use {
-                            ImageCompressor.compressTo(contentResolver, f.uri, maxSize, 82, false, it)
+                        val tempName = "${FileOps.TEMP_PREFIX}compressed_${System.nanoTime()}.tmp"
+                        val temp = FileOps.createFile(
+                            contentResolver, uri, f.parentDocId, tempName, "application/octet-stream"
+                        ).also { cmpTemp = it }
+                        try {
+                            val out = contentResolver.openOutputStream(temp, "wt")
+                                ?: throw IllegalStateException("无法写文件")
+                            val r = out.use {
+                                ImageCompressor.compressTo(contentResolver, f.uri, maxSize, 82, false, it)
+                            }
+                            verifyImage(temp)
+                            if (FileOps.renameRaw(contentResolver, temp, name) == null) {
+                                throw IllegalStateException("压缩完成但无法发布 $name")
+                            }
+                            cmpTemp = null
+                            before = r.before
+                            saved += r.saved
+                            ok++
+                        } catch (t: Throwable) {
+                            FileOps.delete(contentResolver, temp)
+                            cmpTemp = null
+                            throw t
                         }
-                        before = r.before
-                        saved += r.saved
-                        ok++
                     }
                 } catch (t: Throwable) {
                     cmpTemp?.let { FileOps.delete(contentResolver, it) }
@@ -858,11 +1028,25 @@ class MainActivity : AppCompatActivity() {
                     val dot = f.name.lastIndexOf('.')
                     val stem = if (dot > 0) f.name.substring(0, dot) else f.name
                     val name = FileOps.uniqueName("${stem}_noexif.jpg", taken)
+                    val tempName = "${FileOps.TEMP_PREFIX}noexif_${System.nanoTime()}.tmp"
+                    val temp = FileOps.createFile(
+                        contentResolver, uri, f.parentDocId, tempName, "application/octet-stream"
+                    )
+                    val removed = try {
+                        val input = contentResolver.openInputStream(f.uri) ?: throw IllegalStateException("无法读取")
+                        val out = contentResolver.openOutputStream(temp, "wt")
+                            ?: throw IllegalStateException("无法写入")
+                        input.use { ins -> out.use { os -> ExifUtil.strip(ins, os) } }.also {
+                            verifyImage(temp)
+                            if (FileOps.renameRaw(contentResolver, temp, name) == null) {
+                                throw IllegalStateException("处理完成但无法发布 $name")
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        FileOps.delete(contentResolver, temp)
+                        throw t
+                    }
                     taken.add(name.lowercase())
-                    val dest = FileOps.createFile(contentResolver, uri, f.parentDocId, name, "image/jpeg")
-                    val input = contentResolver.openInputStream(f.uri) ?: throw IllegalStateException("无法读取")
-                    val out = contentResolver.openOutputStream(dest, "wt") ?: throw IllegalStateException("无法写入")
-                    val removed = input.use { ins -> out.use { os -> ExifUtil.strip(ins, os) } }
                     ok++
                     ui.post { log("✔ ${f.name} → $name（移除 $removed 段元数据）") }
                 } catch (t: Throwable) {
@@ -873,6 +1057,21 @@ class MainActivity : AppCompatActivity() {
             }
             ui.post { log("🎉 完成 $ok 张，失败 $fail 张") }
         }
+    }
+
+    private fun verifyImage(uri: Uri) {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val boundsInput = contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法验证图片")
+        boundsInput.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IllegalStateException("输出不是有效图片")
+        }
+        var sample = 1
+        while (bounds.outWidth / sample > 512 || bounds.outHeight / sample > 512) sample *= 2
+        val bitmap = contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: throw IllegalStateException("图片数据校验失败")
+        bitmap.recycle()
     }
 
     // ---------------- 重命名 ----------------
@@ -1339,12 +1538,21 @@ class MainActivity : AppCompatActivity() {
                     if (!Id3Editor.hasFrame(contentResolver, tmp, checkId)) {
                         throw IllegalStateException("校验失败：缺少 $checkId")
                     }
-                    if (!FileOps.swapIn(contentResolver, uri, f, tmp)) {
-                        throw IllegalStateException("替换原文件失败")
+                    val swap = FileOps.swapIn(contentResolver, uri, f, tmp)
+                    if (swap == FileOps.SwapResult.FAILED_BEFORE_SWAP ||
+                        swap == FileOps.SwapResult.FAILED_RESTORED
+                    ) {
+                        throw IllegalStateException(
+                            if (swap == FileOps.SwapResult.FAILED_RESTORED) "替换失败，原文件已还原"
+                            else "无法暂存原文件，未执行替换"
+                        )
                     }
                     temp = null      // 已交给 swapIn 改名成正式文件，绝不能再删
                     ok++
                     ui.post { log("✔ ${f.name}") }
+                    if (swap == FileOps.SwapResult.BACKUP_REMAINS) {
+                        ui.post { log("⚠️ ${f.name} 已更新；原文件隐藏备份未能删除") }
+                    }
                 } catch (t: Throwable) {
                     temp?.let { FileOps.delete(contentResolver, it) }   // 拒收/失败时把临时文件清掉
                     fail++
