@@ -24,6 +24,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
@@ -441,7 +442,8 @@ class MainActivity : AppCompatActivity() {
             dirStack.add(e.documentId to e.name)
             loadDir()
         } else {
-            toast("${e.name}")
+            if (isTextLike(e.name)) showTextEditor(e)
+            else toast("${e.name}")
         }
     }
 
@@ -1378,6 +1380,82 @@ class MainActivity : AppCompatActivity() {
             "txt", "md", "csv", "json", "xml", "html", "htm", "ini", "yaml", "yml",
             "log", "kt", "java", "js", "ts", "css", "gradle", "properties", "srt"
         )
+    }
+
+    private fun showTextEditor(target: DocEntry) {
+        val uri = treeUri ?: return
+        io.execute {
+            val text = try {
+                contentResolver.openInputStream(target.uri)?.use {
+                    TextBatch.readText(it)
+                } ?: throw IllegalStateException("无法读取文件")
+            } catch (t: Throwable) {
+                ui.post { toast("无法打开 ${target.name}: ${t.message}") }
+                return@execute
+            }
+
+            ui.post {
+                val editor = EditText(this).apply {
+                    setText(text)
+                    setTextSize(13f)
+                    typeface = Typeface.MONOSPACE
+                    setHorizontallyScrolling(true)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    minHeight = dp(300)
+                    isSingleLine = false
+                }
+                val scroll = ScrollView(this).apply {
+                    addView(editor)
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                }
+                val dialog = MaterialAlertDialogBuilder(this)
+                    .setTitle("编辑 ${target.name}")
+                    .setMessage("保存时会创建副本，不会覆盖原文件")
+                    .setView(scroll)
+                    .setPositiveButton("保存副本", null)
+                    .setNegativeButton("取消", null)
+                    .create()
+                dialog.show()
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    val edited = editor.text.toString()
+                    val lowerName = target.name.lowercase(Locale.ROOT)
+                    if (lowerName.endsWith(".json")) {
+                        try {
+                            try {
+                                org.json.JSONObject(edited)
+                            } catch (_: org.json.JSONException) {
+                                org.json.JSONArray(edited)
+                            }
+                        } catch (t: Throwable) {
+                            toast("JSON 格式有误：${t.message}")
+                            return@setOnClickListener
+                        }
+                    }
+                    dialog.dismiss()
+                    saveTextCopy(target, edited)
+                }
+            }
+        }
+    }
+
+    private fun saveTextCopy(target: DocEntry, text: String) {
+        val uri = treeUri ?: return
+        runTask("保存文本副本") {
+            try {
+                val dot = target.name.lastIndexOf('.')
+                val stem = if (dot > 0) target.name.substring(0, dot) else target.name
+                val ext = if (dot > 0) target.name.substring(dot) else ""
+                val taken = entries.map { it.name.lowercase(Locale.ROOT) }.toMutableSet()
+                val name = FileOps.uniqueName("${stem}_edited$ext", taken)
+                val dest = FileOps.createFile(contentResolver, uri, target.parentDocId, name, "text/plain")
+                val out = contentResolver.openOutputStream(dest, "wt")
+                    ?: throw IllegalStateException("无法写入副本")
+                out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                ui.post { log("✔ 已保存副本：$name") }
+            } catch (t: Throwable) {
+                ui.post { log("✖ 保存副本失败：${t.message}") }
+            }
+        }
     }
 
     private fun showTextBatch() {

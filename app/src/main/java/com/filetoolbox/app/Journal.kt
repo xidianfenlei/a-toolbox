@@ -117,6 +117,7 @@ object Journal {
 
         var ok = 0
         var fail = 0
+        val failedRows = HashSet<String>()
         for (row in target.asReversed()) {
             val type = row[4]
             val docId = row[5]
@@ -149,12 +150,24 @@ object Journal {
                 }
             } catch (t: Throwable) {
                 fail++
+                failedRows.add(row.joinToString("\t"))
                 log("✖ 撤销失败 ${row[7]}: ${t.message}")
             }
         }
 
-        // 撤销成功后把这条任务的记录删掉，避免重复撤销
-        val rest = all.filterNot { val p = it.split("\t"); p.size >= 10 && p[0] == "v1" && p[1] == taskId }
+        // 全部成功时清掉任务；部分失败时只保留失败行，允许修复后重试。
+        val rest = if (fail == 0) {
+            all.filterNot { line ->
+                val p = line.split('\t')
+                p.size >= 10 && p[0] == "v1" && p[1] == taskId
+            }
+        } else {
+            all.filter { line ->
+                val p = line.split('\t')
+                val isTask = p.size >= 10 && p[0] == "v1" && p[1] == taskId
+                !isTask || line in failedRows
+            }
+        }
         writeLines(cr, treeUri, dir, rest.joinToString("\n"))
         return ok to fail
     }

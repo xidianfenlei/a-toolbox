@@ -217,7 +217,20 @@ object FileOps {
                 )
                 if (moved != null) {
                     if (destName != src.name) {
-                        renameRaw(cr, moved, destName)
+                        val renamed = renameRaw(cr, moved, destName)
+                        if (renamed == null) {
+                            try {
+                                DocumentsContract.moveDocument(
+                                    cr,
+                                    moved,
+                                    docUri(treeUri, destParentDocId),
+                                    docUri(treeUri, src.parentDocId)
+                                )
+                            } catch (_: Exception) {
+                                // 回滚失败时保留原始异常，避免继续报告移动成功
+                            }
+                            throw IOException("移动后改名失败: $destName")
+                        }
                     }
                     return
                 }

@@ -16,6 +16,11 @@ object TextBatch {
 
     data class Info(val charset: String, val hadBom: Boolean, val crlf: Int, val lf: Int)
 
+    fun readText(input: InputStream, cap: Int = 8 * 1024 * 1024): String {
+        val raw = readAll(input, cap)
+        return decode(raw)
+    }
+
     fun detect(input: InputStream): Info {
         val head = ByteArray(4)
         val n = input.read(head)
@@ -80,7 +85,7 @@ object TextBatch {
         }
     }
 
-    private fun readAll(input: InputStream): ByteArray {
+    private fun readAll(input: InputStream, cap: Int = 8 * 1024 * 1024): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(64 * 1024)
         var total = 0L
@@ -88,7 +93,7 @@ object TextBatch {
             val n = input.read(buf)
             if (n <= 0) break
             total += n
-            if (total > 8L * 1024 * 1024) throw IOException("文件超过 8MB，跳过")
+            if (total > cap) throw IOException("文件超过 ${cap / 1024 / 1024}MB，已跳过")
             out.write(buf, 0, n)
         }
         return out.toByteArray()
