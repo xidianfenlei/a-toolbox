@@ -4,17 +4,19 @@ import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
  * 内置自检：在真机上用合成样本验证字节级逻辑，不需要用户准备任何文件。
- * 覆盖：MP3 的 ID3 改写、EXIF 读取、EXIF 剥离、EPUB 重打包、dHash、重命名计划、重名处理。
+ * 覆盖：媒体元数据处理、相似图、重命名、文本校验与 ZIP 路径安全。
  */
 object SelfTest {
 
@@ -140,6 +142,40 @@ object SelfTest {
             require(BatchRenamer.containsIllegal("a:b")) { "冒号没拦住" }
             require(!BatchRenamer.containsIllegal("正常-名字_2024")) { "正常名字被误判" }
             "ok"
+        }
+
+        check("文本编辑拒绝二进制内容") {
+            val text = TextBatch.readText(ByteArrayInputStream("你好\nhello".toByteArray(Charsets.UTF_8)))
+            require(text.contains("你好")) { "UTF-8 文本内容不正确" }
+            try {
+                TextBatch.readText(ByteArrayInputStream(byteArrayOf(0, 1, 2, 3)))
+                error("二进制文件不应被当作文本")
+            } catch (_: IOException) {
+                // Expected for binary content.
+            }
+            "文本正常读取，二进制内容被拦截"
+        }
+
+        check("JSON 严格校验") {
+            TextBatch.validateJson("""{"ok":true}""")
+            TextBatch.validateJson("true")
+            try {
+                TextBatch.validateJson("""{"ok":true} trailing""")
+                error("JSON 后的多余内容未被拦截")
+            } catch (_: IOException) {
+                // Expected for trailing content.
+            }
+            "尾随内容被拦截"
+        }
+
+        check("ZIP 路径防穿越") {
+            require(ZipOps.safeEntryParts("docs/readme.txt") == listOf("docs", "readme.txt")) {
+                "正常相对路径未通过"
+            }
+            require(ZipOps.safeEntryParts("../outside.txt") == null) { "未拦截 .. 路径" }
+            require(ZipOps.safeEntryParts("/absolute.txt") == null) { "未拦截绝对路径" }
+            require(ZipOps.safeEntryParts("C:/outside.txt") == null) { "未拦截盘符路径" }
+            "路径穿越与绝对路径已拦截"
         }
 
         runCatching { dir.deleteRecursively() }

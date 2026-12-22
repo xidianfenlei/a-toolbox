@@ -549,6 +549,7 @@ class MainActivity : AppCompatActivity() {
     private fun setRunning(running: Boolean) {
         bar.visibility = if (running) View.VISIBLE else View.GONE
         btnCancel.visibility = if (running) View.VISIBLE else View.GONE
+        if (!running) bar.isIndeterminate = false
         for (b in actionButtons) b.isEnabled = !running
     }
 
@@ -1360,16 +1361,152 @@ class MainActivity : AppCompatActivity() {
     private fun showMoreMenu() {
         MaterialAlertDialogBuilder(this)
             .setTitle("更多")
-            .setItems(arrayOf("文本批处理（换行 / 编码）", "生成 SHA-256 清单", "用最近清单校验", "使用说明")) { _, which ->
+            .setItems(arrayOf("ZIP 压缩 / 解压", "文本批处理（换行 / 编码）", "生成 SHA-256 清单", "用最近清单校验", "使用说明")) { _, which ->
                 when (which) {
-                    0 -> showTextBatch()
-                    1 -> runManifest()
-                    2 -> runVerify()
+                    0 -> showZipMenu()
+                    1 -> showTextBatch()
+                    2 -> runManifest()
+                    3 -> runVerify()
                     else -> showHelp()
                 }
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    private fun showZipMenu() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("ZIP 工具")
+            .setItems(arrayOf("压缩为 ZIP", "解压 ZIP")) { _, which ->
+                if (which == 0) promptCreateZip() else startZipExtract()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun promptCreateZip() {
+        val roots = if (selection.isNotEmpty()) {
+            entries.filter { it.documentId in selection }
+        } else {
+            entries.filter { !it.isDir && !it.name.startsWith(".") }
+        }
+        if (roots.isEmpty()) {
+            toast("没有可压缩的文件或文件夹")
+            return
+        }
+
+        val nameInput = EditText(this).apply {
+            setText("archive.zip")
+            setSelection(text.length)
+            hint = "ZIP 文件名"
+            setSingleLine()
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("压缩 ${roots.size} 个项目")
+            .setMessage("所选文件夹会递归打包；未选择时仅打包当前目录中的文件。隐藏文件和临时文件会跳过。")
+            .setView(nameInput)
+            .setPositiveButton("开始压缩", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            var name = nameInput.text.toString().trim()
+            if (name.isBlank() || BatchRenamer.containsIllegal(name)) {
+                toast("请输入有效的 ZIP 文件名")
+                return@setOnClickListener
+            }
+            if (!name.endsWith(".zip", ignoreCase = true)) name += ".zip"
+            val taken = entries.map { it.name.lowercase(Locale.ROOT) }.toMutableSet()
+            name = FileOps.uniqueName(name, taken)
+            dialog.dismiss()
+            startZipCreate(roots, name)
+        }
+    }
+
+    private fun startZipCreate(roots: List<DocEntry>, archiveName: String) {
+        val uri = treeUri ?: return
+        val parentId = currentDirId() ?: return
+        runTask("ZIP 压缩") {
+            try {
+                val sources = ZipOps.collectSources(contentResolver, uri, roots) { cancelFlag.get() }
+                if (sources.isEmpty()) throw IllegalStateException("没有可压缩的文件")
+                ZipOps.createArchive(
+                    contentResolver, uri, parentId, archiveName, sources,
+                    { cancelFlag.get() },
+                    { done, total ->
+                        ui.post {
+                            if (total > 0) bar.setProgressCompat(done * 100 / total, true)
+                        }
+                    }
+                )
+                ui.post { log("✔ 已创建 $archiveName（${sources.size} 个文件）") }
+            } catch (t: Throwable) {
+                if (t is java.io.InterruptedIOException) {
+                    ui.post { log("⏹ ZIP 压缩已取消") }
+                } else {
+                    throw t
+                }
+            }
+        }
+    }
+
+    private fun startZipExtract() {
+        val archives = targets().filter { it.name.endsWith(".zip", ignoreCase = true) }
+        if (archives.isEmpty()) {
+            toast("当前没有可解压的 ZIP 文件")
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("解压 ${archives.size} 个 ZIP")
+            .setMessage("每个压缩包会解压到当前目录下一个独立的新文件夹；不会覆盖已有文件。")
+            .setPositiveButton("开始解压") { _, _ -> extractArchives(archives) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun extractArchives(archives: List<DocEntry>) {
+        val uri = treeUri ?: return
+        val parentId = currentDirId() ?: return
+        runTask("ZIP 解压") {
+            ui.post { bar.isIndeterminate = true }
+            val taken = entries.map { it.name.lowercase(Locale.ROOT) }.toMutableSet()
+            var completed = 0
+            var failed = 0
+            var cancelled = false
+            for (archive in archives) {
+                if (cancelFlag.get()) {
+                    cancelled = true
+                    break
+                }
+                val base = archive.name.dropLast(4).ifBlank { "解压文件" }
+                val folderName = FileOps.uniqueName(base, taken)
+                taken.add(folderName.lowercase(Locale.ROOT))
+                try {
+                    val folder = FileOps.ensureDirStrict(contentResolver, uri, parentId, folderName)
+                    val result = ZipOps.extract(
+                        contentResolver, uri, archive, folder.documentId,
+                        { cancelFlag.get() }
+                    )
+                    completed++
+                    ui.post {
+                        log("✔ ${archive.name} → $folderName（${result.files} 个文件，${result.bytes} 字节）")
+                    }
+                } catch (t: Throwable) {
+                    if (t is java.io.InterruptedIOException) {
+                        cancelled = true
+                        ui.post { log("⏹ ZIP 解压已取消；已解出的文件保留在 $folderName") }
+                        break
+                    }
+                    failed++
+                    ui.post { log("✖ ${archive.name} 解压失败：${t.message}；部分文件可能保留在 $folderName") }
+                }
+            }
+            if (cancelled) {
+                ui.post { log("⏹ ZIP 解压已停止：成功 $completed，失败 $failed") }
+            } else {
+                ui.post { log("🎉 ZIP 解压完成：成功 $completed，失败 $failed") }
+            }
+        }
     }
 
     private fun isTextLike(name: String): Boolean {
@@ -1383,7 +1520,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTextEditor(target: DocEntry) {
-        val uri = treeUri ?: return
+        if (treeUri == null) return
         io.execute {
             val text = try {
                 contentResolver.openInputStream(target.uri)?.use {
@@ -1410,22 +1547,27 @@ class MainActivity : AppCompatActivity() {
                 }
                 val dialog = MaterialAlertDialogBuilder(this)
                     .setTitle("编辑 ${target.name}")
-                    .setMessage("保存时会创建副本，不会覆盖原文件")
+                    .setMessage("保存时会创建 UTF-8 副本，不会覆盖原文件")
                     .setView(scroll)
                     .setPositiveButton("保存副本", null)
-                    .setNegativeButton("取消", null)
+                    .setNegativeButton("关闭编辑", null)
                     .create()
+                var dirty = false
+                editor.addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                        dirty = true
+                    }
+                    override fun afterTextChanged(s: Editable?) = Unit
+                })
+                dialog.setCancelable(false)
                 dialog.show()
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                     val edited = editor.text.toString()
                     val lowerName = target.name.lowercase(Locale.ROOT)
                     if (lowerName.endsWith(".json")) {
                         try {
-                            try {
-                                org.json.JSONObject(edited)
-                            } catch (_: org.json.JSONException) {
-                                org.json.JSONArray(edited)
-                            }
+                            TextBatch.validateJson(edited)
                         } catch (t: Throwable) {
                             toast("JSON 格式有误：${t.message}")
                             return@setOnClickListener
@@ -1433,6 +1575,27 @@ class MainActivity : AppCompatActivity() {
                     }
                     dialog.dismiss()
                     saveTextCopy(target, edited)
+                }
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                    if (!dirty) {
+                        dialog.dismiss()
+                        return@setOnClickListener
+                    }
+                    MaterialAlertDialogBuilder(this)
+                        .setMessage("放弃尚未保存的修改？")
+                        .setPositiveButton("放弃") { _, _ -> dialog.dismiss() }
+                        .setNegativeButton("继续编辑", null)
+                        .show()
+                }
+                dialog.setOnKeyListener { _, keyCode, event ->
+                    if (keyCode == android.view.KeyEvent.KEYCODE_BACK &&
+                        event.action == android.view.KeyEvent.ACTION_UP
+                    ) {
+                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
         }
@@ -1447,10 +1610,21 @@ class MainActivity : AppCompatActivity() {
                 val ext = if (dot > 0) target.name.substring(dot) else ""
                 val taken = entries.map { it.name.lowercase(Locale.ROOT) }.toMutableSet()
                 val name = FileOps.uniqueName("${stem}_edited$ext", taken)
-                val dest = FileOps.createFile(contentResolver, uri, target.parentDocId, name, "text/plain")
-                val out = contentResolver.openOutputStream(dest, "wt")
-                    ?: throw IllegalStateException("无法写入副本")
-                out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                val tempName = "${FileOps.TEMP_PREFIX}edited_${System.nanoTime()}.tmp"
+                val temp = FileOps.createFile(
+                    contentResolver, uri, target.parentDocId, tempName, "application/octet-stream"
+                )
+                try {
+                    val out = contentResolver.openOutputStream(temp, "wt")
+                        ?: throw IllegalStateException("无法写入副本")
+                    out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    if (FileOps.renameRaw(contentResolver, temp, name) == null) {
+                        throw IllegalStateException("副本写入完成，但无法改名为 $name")
+                    }
+                } catch (t: Throwable) {
+                    FileOps.delete(contentResolver, temp)
+                    throw t
+                }
                 ui.post { log("✔ 已保存副本：$name") }
             } catch (t: Throwable) {
                 ui.post { log("✖ 保存副本失败：${t.message}") }

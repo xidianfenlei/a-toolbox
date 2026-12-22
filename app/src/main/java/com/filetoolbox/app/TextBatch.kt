@@ -1,8 +1,11 @@
 package com.filetoolbox.app
 
+import android.util.JsonReader
+import android.util.JsonToken
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 
@@ -18,7 +21,43 @@ object TextBatch {
 
     fun readText(input: InputStream, cap: Int = 8 * 1024 * 1024): String {
         val raw = readAll(input, cap)
-        return decode(raw)
+        val text = decode(raw)
+        if ('\u0000' in text) throw IOException("文件包含二进制内容，不能作为文本编辑")
+        val controls = text.count { it < ' ' && it != '\n' && it != '\r' && it != '\t' && it != '\u000C' }
+        if (text.isNotEmpty() && controls * 100 > text.length * 2) {
+            throw IOException("文件包含过多控制字符，不能作为文本编辑")
+        }
+        return text
+    }
+
+    fun validateJson(text: String) {
+        val reader = JsonReader(StringReader(text)).apply { isLenient = false }
+        fun readValue() {
+            when (reader.peek()) {
+                JsonToken.BEGIN_ARRAY -> {
+                    reader.beginArray()
+                    while (reader.hasNext()) readValue()
+                    reader.endArray()
+                }
+                JsonToken.BEGIN_OBJECT -> {
+                    reader.beginObject()
+                    while (reader.hasNext()) {
+                        reader.nextName()
+                        readValue()
+                    }
+                    reader.endObject()
+                }
+                JsonToken.STRING -> reader.nextString()
+                JsonToken.NUMBER -> reader.nextString()
+                JsonToken.BOOLEAN -> reader.nextBoolean()
+                JsonToken.NULL -> reader.nextNull()
+                else -> throw IOException("JSON 内容不完整")
+            }
+        }
+        reader.use {
+            readValue()
+            if (reader.peek() != JsonToken.END_DOCUMENT) throw IOException("JSON 末尾存在多余内容")
+        }
     }
 
     fun detect(input: InputStream): Info {

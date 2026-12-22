@@ -109,6 +109,16 @@ jobs:
       - name: Build release APK
         run: gradle :app:assembleRelease --no-daemon --build-cache
 
+      - name: Enforce APK size limit
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          SIZE=$(stat -c%s "$APK")
+          echo "Release APK size: $SIZE bytes"
+          if [ "$SIZE" -gt 10485760 ]; then
+            echo "::error::Release APK exceeds the 10 MiB size limit"
+            exit 1
+          fi
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

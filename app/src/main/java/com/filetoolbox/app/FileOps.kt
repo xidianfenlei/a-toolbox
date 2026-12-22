@@ -38,14 +38,26 @@ object FileOps {
         DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
 
     /** 列出目录下的直接子项 */
-    fun children(cr: ContentResolver, treeUri: Uri, parentDocId: String): List<DocEntry> {
+    fun children(cr: ContentResolver, treeUri: Uri, parentDocId: String): List<DocEntry> =
+        readChildren(cr, treeUri, parentDocId, strict = false)
+
+    /** Strict variant for operations where treating a failed listing as an empty directory is unsafe. */
+    fun childrenStrict(cr: ContentResolver, treeUri: Uri, parentDocId: String): List<DocEntry> =
+        readChildren(cr, treeUri, parentDocId, strict = true)
+
+    private fun readChildren(
+        cr: ContentResolver,
+        treeUri: Uri,
+        parentDocId: String,
+        strict: Boolean
+    ): List<DocEntry> {
         val childUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val out = ArrayList<DocEntry>()
         val cursor = try {
             cr.query(childUri, PROJECTION, null, null, null)
         } catch (e: Exception) {
-            null
-        } ?: return out
+            if (strict) throw IOException("无法读取目录", e) else null
+        } ?: if (strict) throw IOException("无法读取目录") else return out
 
         cursor.use { c ->
             while (c.moveToNext()) {
@@ -65,6 +77,9 @@ object FileOps {
         }
         return out
     }
+
+    fun findChildStrict(cr: ContentResolver, treeUri: Uri, parentDocId: String, name: String): DocEntry? =
+        childrenStrict(cr, treeUri, parentDocId).firstOrNull { it.name.equals(name, ignoreCase = true) }
 
     /**
      * 广度优先收集文件；recursive=false 只看第一层。
@@ -109,6 +124,31 @@ object FileOps {
         }
         if (created == null) {
             findChild(cr, treeUri, parentDocId, name)?.let { if (it.isDir) return it }
+            throw IOException("无法创建文件夹 $name")
+        }
+        return DocEntry(
+            uri = created,
+            documentId = DocumentsContract.getDocumentId(created),
+            name = name,
+            mime = Document.MIME_TYPE_DIR,
+            size = -1L,
+            lastModified = 0L,
+            parentDocId = parentDocId
+        )
+    }
+
+    fun ensureDirStrict(cr: ContentResolver, treeUri: Uri, parentDocId: String, name: String): DocEntry {
+        findChildStrict(cr, treeUri, parentDocId, name)?.let {
+            if (it.isDir) return it
+            throw IOException("同名文件已存在：$name")
+        }
+        val created = try {
+            DocumentsContract.createDocument(cr, docUri(treeUri, parentDocId), Document.MIME_TYPE_DIR, name)
+        } catch (e: Exception) {
+            throw IOException("无法创建文件夹 $name", e)
+        }
+        if (created == null) {
+            findChildStrict(cr, treeUri, parentDocId, name)?.let { if (it.isDir) return it }
             throw IOException("无法创建文件夹 $name")
         }
         return DocEntry(
@@ -207,36 +247,36 @@ object FileOps {
         destParentDocId: String,
         destName: String
     ) {
+        var moved: Uri? = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && src.parentDocId.isNotBlank()) {
             try {
-                val moved = DocumentsContract.moveDocument(
+                moved = DocumentsContract.moveDocument(
                     cr,
                     src.uri,
                     docUri(treeUri, src.parentDocId),
                     docUri(treeUri, destParentDocId)
                 )
-                if (moved != null) {
-                    if (destName != src.name) {
-                        val renamed = renameRaw(cr, moved, destName)
-                        if (renamed == null) {
-                            try {
-                                DocumentsContract.moveDocument(
-                                    cr,
-                                    moved,
-                                    docUri(treeUri, destParentDocId),
-                                    docUri(treeUri, src.parentDocId)
-                                )
-                            } catch (_: Exception) {
-                                // 回滚失败时保留原始异常，避免继续报告移动成功
-                            }
-                            throw IOException("移动后改名失败: $destName")
-                        }
-                    }
-                    return
-                }
             } catch (e: Exception) {
-                // 交给下面的回退逻辑
+                moved = null
             }
+        }
+        if (moved != null) {
+            if (destName != src.name && renameRaw(cr, moved, destName) == null) {
+                var rolledBack = false
+                try {
+                    rolledBack = DocumentsContract.moveDocument(
+                        cr,
+                        moved,
+                        docUri(treeUri, destParentDocId),
+                        docUri(treeUri, src.parentDocId)
+                    ) != null
+                } catch (_: Exception) {
+                    // Report that the file may remain in the destination if rollback fails.
+                }
+                val detail = if (rolledBack) "文件已移回原目录" else "文件可能仍在目标目录"
+                throw IOException("移动后改名失败: $destName（$detail）")
+            }
+            return
         }
         copyAndDelete(cr, treeUri, src, destParentDocId, destName)
     }
