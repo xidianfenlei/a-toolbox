@@ -1481,24 +1481,41 @@ class MainActivity : AppCompatActivity() {
                 val base = archive.name.dropLast(4).ifBlank { "解压文件" }
                 val folderName = FileOps.uniqueName(base, taken)
                 taken.add(folderName.lowercase(Locale.ROOT))
+                var stagingDocId: String? = null
                 try {
-                    val folder = FileOps.ensureDirStrict(contentResolver, uri, parentId, folderName)
+                    val stagingName = "${FileOps.TEMP_PREFIX}unzip_${System.nanoTime()}"
+                    val staging = FileOps.ensureDirStrict(contentResolver, uri, parentId, stagingName)
+                    stagingDocId = staging.documentId
                     val result = ZipOps.extract(
-                        contentResolver, uri, archive, folder.documentId,
+                        contentResolver, uri, archive, staging.documentId,
                         { cancelFlag.get() }
                     )
+                    if (FileOps.renameRaw(contentResolver, staging.uri, folderName) == null) {
+                        throw IllegalStateException("解压完成，但无法发布目标文件夹 $folderName")
+                    }
+                    stagingDocId = null
                     completed++
                     ui.post {
                         log("✔ ${archive.name} → $folderName（${result.files} 个文件，${result.bytes} 字节）")
                     }
                 } catch (t: Throwable) {
+                    var cleanupError: String? = null
+                    stagingDocId?.let { stagingId ->
+                        try {
+                            ZipOps.deleteTree(contentResolver, uri, stagingId)
+                        } catch (cleanup: Throwable) {
+                            cleanupError = cleanup.message
+                        }
+                    }
                     if (t is java.io.InterruptedIOException) {
                         cancelled = true
-                        ui.post { log("⏹ ZIP 解压已取消；已解出的文件保留在 $folderName") }
+                        val detail = cleanupError?.let { "；暂存清理失败：$it" } ?: "；未生成可见半成品"
+                        ui.post { log("⏹ ZIP 解压已取消$detail") }
                         break
                     }
                     failed++
-                    ui.post { log("✖ ${archive.name} 解压失败：${t.message}；部分文件可能保留在 $folderName") }
+                    val detail = cleanupError?.let { "；暂存清理失败：$it" } ?: "；未留下可见半成品"
+                    ui.post { log("✖ ${archive.name} 解压失败：${t.message}$detail") }
                 }
             }
             if (cancelled) {
@@ -1674,12 +1691,23 @@ class MainActivity : AppCompatActivity() {
                     val name = FileOps.uniqueName("${stem}_fixed$extPart", taken)
                     taken.add(name.lowercase(Locale.ROOT))
 
-                    val dest = FileOps.createFile(contentResolver, uri, f.parentDocId, name, "text/plain")
                     val bytes = (contentResolver.openInputStream(f.uri)
                         ?: throw IllegalStateException("无法读取")).use { TextBatch.convert(it, options) }
-                    val out = contentResolver.openOutputStream(dest, "wt")
-                        ?: throw IllegalStateException("无法写入")
-                    out.use { it.write(bytes) }
+                    val tempName = "${FileOps.TEMP_PREFIX}text_${System.nanoTime()}.tmp"
+                    val temp = FileOps.createFile(
+                        contentResolver, uri, f.parentDocId, tempName, "application/octet-stream"
+                    )
+                    try {
+                        val out = contentResolver.openOutputStream(temp, "wt")
+                            ?: throw IllegalStateException("无法写入")
+                        out.use { it.write(bytes) }
+                        if (FileOps.renameRaw(contentResolver, temp, name) == null) {
+                            throw IllegalStateException("无法发布处理结果 $name")
+                        }
+                    } catch (t: Throwable) {
+                        FileOps.delete(contentResolver, temp)
+                        throw t
+                    }
                     ok++
                     ui.post { log("✔ ${f.name} → $name（${bytes.size} 字节）") }
                 } catch (t: Throwable) {

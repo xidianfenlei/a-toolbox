@@ -114,8 +114,8 @@ jobs:
           APK=app/build/outputs/apk/release/app-release.apk
           SIZE=$(stat -c%s "$APK")
           echo "Release APK size: $SIZE bytes"
-          if [ "$SIZE" -gt 10485760 ]; then
-            echo "::error::Release APK exceeds the 10 MiB size limit"
+          if [ "$SIZE" -gt 8388608 ]; then
+            echo "::error::Release APK exceeds the 8 MiB size limit"
             exit 1
           fi
 

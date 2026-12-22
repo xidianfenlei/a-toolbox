@@ -107,11 +107,8 @@ object ZipOps {
                     progress(index + 1, sources.size)
                 }
             }
-            if (FileOps.renameRaw(cr, tempUri, archiveName) == null) {
-                throw IOException("ZIP 已生成，但无法改名为 $archiveName")
-            }
-            return FileOps.findChildStrict(cr, treeUri, parentDocId, archiveName)?.uri
-                ?: throw IOException("ZIP 已生成，但无法确认文件")
+            return FileOps.renameRaw(cr, tempUri, archiveName)
+                ?: throw IOException("ZIP 已生成，但无法改名为 $archiveName")
         } catch (t: Throwable) {
             FileOps.delete(cr, tempUri)
             throw t
@@ -217,6 +214,30 @@ object ZipOps {
             }
         }
         return Result(files, totalBytes)
+    }
+
+    fun deleteTree(cr: ContentResolver, treeUri: Uri, rootDocId: String) {
+        val stack = ArrayDeque<Pair<String, Boolean>>()
+        val visited = HashSet<String>()
+        stack.addLast(rootDocId to false)
+        visited.add(rootDocId)
+        while (stack.isNotEmpty()) {
+            val (docId, expanded) = stack.removeLast()
+            if (expanded) {
+                if (!FileOps.delete(cr, FileOps.docUri(treeUri, docId))) {
+                    throw IOException("无法删除暂存项目：$docId")
+                }
+                continue
+            }
+            stack.addLast(docId to true)
+            for (child in FileOps.childrenStrict(cr, treeUri, docId)) {
+                if (child.isDir) {
+                    if (visited.add(child.documentId)) stack.addLast(child.documentId to false)
+                } else if (!FileOps.delete(cr, child.uri)) {
+                    throw IOException("无法删除暂存文件：${child.name}")
+                }
+            }
+        }
     }
 
     fun safeEntryParts(path: String): List<String>? {
